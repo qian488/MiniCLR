@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>MiniCLR.Cli</RootNamespace>
+    <AssemblyName>miniclr</AssemblyName>
+    <RollForward>Major</RollForward>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\MiniCLR.Core\MiniCLR.Core.csproj" />
+    <ProjectReference Include="..\MiniCLR.Runtime\MiniCLR.Runtime.csproj" />
+    <ProjectReference Include="..\MiniCLR.Vm\MiniCLR.Vm.csproj" />
+    <ProjectReference Include="..\MiniCLR.Debugger\MiniCLR.Debugger.csproj" />
+  </ItemGroup>
+</Project>

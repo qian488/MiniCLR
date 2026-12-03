@@ -1,0 +1,13 @@
+<Project>
+  <!--
+    构建环境说明（在 .NET 9 SDK + 受限沙箱下验证）：
+    1. 并行构建时，ProjectReference 的 GetTargetFrameworks 偶尔在子节点里静默失败
+       （只报告 “0 个警告 / 0 个错误”，但退出码为 1）。关闭并行构建可稳定复现真实错误。
+    2. Restore 的工程引用遍历在若干组合下同样会静默失败，强制关闭 SkipNonexistentTargets 可规避。
+    这两项只影响构建编排方式，不影响任何产物的语义。
+  -->
+  <PropertyGroup>
+    <RestoreUseSkipNonexistentTargets>false</RestoreUseSkipNonexistentTargets>
+    <BuildInParallel>false</BuildInParallel>
+  </PropertyGroup>
+</Project>

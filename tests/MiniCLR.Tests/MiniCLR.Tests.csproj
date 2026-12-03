@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>MiniCLR.Tests</RootNamespace>
+    <AssemblyName>MiniCLR.Tests</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!--
+      本机为离线环境，只使用全局包缓存中可用的 NUnit 4.3.2。
+      测试由 tools/MiniCLR.TestRunner 在进程内运行（本沙箱无法启动 VSTest 的 testhost），
+      入口脚本：仓库根目录的 run-tests.ps1。
+    -->
+    <PackageReference Include="NUnit" Version="4.3.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\MiniCLR.Core\MiniCLR.Core.csproj" />
+    <ProjectReference Include="..\..\src\MiniCLR.Runtime\MiniCLR.Runtime.csproj" />
+    <ProjectReference Include="..\..\src\MiniCLR.Vm\MiniCLR.Vm.csproj" />
+    <ProjectReference Include="..\..\src\MiniCLR.Debugger\MiniCLR.Debugger.csproj" />
+    <ProjectReference Include="..\..\src\MiniCLR.Cli\MiniCLR.Cli.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="NUnit.Framework" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\samples\**\*.mc" LinkBase="Samples" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>MiniCLR.Vm</RootNamespace>
+    <AssemblyName>MiniCLR.Vm</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\MiniCLR.Core\MiniCLR.Core.csproj" />
+    <ProjectReference Include="..\MiniCLR.Runtime\MiniCLR.Runtime.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="MiniCLR.Tests" />
+  </ItemGroup>
+</Project>

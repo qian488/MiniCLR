@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>MiniCLR.TestRunner</AssemblyName>
+    <RootNamespace>MiniCLR.TestRunner</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <RollForward>Major</RollForward>
+
+    <!--
+      自测用的迷你 NUnit 项目放在 selftest/ 下，它有自己的 csproj 和 obj/bin，
+      必须从默认通配里排除，否则它的 obj 生成代码会与本项目冲突（CS0579 重复特性）。
+    -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);selftest/**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!--
+      NUnit 4.3.2 的 nunit.framework.dll 同时提供 NUnitTestAssemblyRunner / ITestListener /
+      TestFilter 等公共 API，运行器直接用它执行测试，不需要 testhost、也不需要 NUnit3TestAdapter。
+    -->
+    <PackageReference Include="NUnit" Version="4.3.2" />
+  </ItemGroup>
+</Project>

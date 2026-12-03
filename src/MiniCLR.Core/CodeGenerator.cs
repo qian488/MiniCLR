@@ -1,0 +1,1189 @@
+using MiniCLR.Core.Ast;
+using MiniCLR.Core.Bytecode;
+using MiniCLR.Core.Diagnostics;
+using MiniCLR.Core.Semantics;
+
+namespace MiniCLR.Core;
+
+/// <summary>
+/// 字节码生成器：把语义分析的绑定树翻译成栈机器指令。
+///
+/// 设计约定：
+///  - 栈式求值：表达式从操作数栈取操作数、把结果放回操作数栈；
+///  - 平台能力（print、字符串格式化、断言、运行时异常）展开为对编译器生成的辅助方法的普通调用；
+///  - 数据（方法索引、类型索引、虚方法槽位、转换种类、跳转目标）集中放在 <see cref="Instruction.Operand"/> 中，
+///    虚拟机按操作码解释该操作数，指令流是一条「单指令流 + 旁路数据」的规则序列；
+///  - 生成过程中同步跟踪栈深度，得到每个方法的 MaxStack。
+/// </summary>
+internal sealed partial class CodeGenerator
+{
+    private readonly Compilation _compilation;
+    private readonly DiagnosticBag _diagnostics;
+    private readonly Dictionary<MethodSymbol, MethodBody> _bodies = new();
+
+    internal CodeGenerator(Compilation compilation, ImageData image, DiagnosticBag diagnostics)
+    {
+        _compilation = compilation;
+        Image = image;
+        _diagnostics = diagnostics;
+    }
+
+    /// <summary>程序级登记表（方法索引 / 类型索引 / 常量池）。</summary>
+    internal ImageData Image { get; }
+
+    /// <summary>编译环境（类型与方法元数据）。</summary>
+    internal Compilation Compilation => _compilation;
+
+    internal DiagnosticBag Diagnostics => _diagnostics;
+
+    internal void Error(string code, string message, SourceSpan span) =>
+        _diagnostics.ReportError(code, message, span, CompilationStage.CodeGeneration);
+
+    internal int MethodIndex(MethodSymbol method) => Image.GetMethodIndex(method);
+
+    internal int TypeIndex(TypeSymbol type) => Image.GetTypeInfoIndex(type);
+
+    /// <summary>
+    /// 打包「槽位 + 宽度」：低 16 位为槽位号，16~23 位为占用的槽数。
+    /// float 变量占 2 个槽，读写时必须知道宽度，否则会破坏相邻变量。
+    /// </summary>
+    internal static int PackSlotWidth(int slot, int slotCount)
+    {
+        var width = Math.Max(1, Math.Min(2, slotCount));
+        return (slot & 0xFFFF) | (width << 16);
+    }
+
+    internal int StringIndex(string value) => Image.GetStringIndex(value);
+
+    internal int DoubleIndex(double value) => Image.GetDoubleIndex(value);
+
+    /// <summary>打印输出时使用的值种类。</summary>
+    internal static ValueKindCode ValueKindOf(Semantics.TypeSymbol type)
+    {
+        if (type.IsInt) return ValueKindCode.Int;
+        if (type.IsFloat) return ValueKindCode.Float;
+        if (type.IsBool) return ValueKindCode.Bool;
+        if (type.IsChar) return ValueKindCode.Char;
+        return ValueKindCode.String;
+    }
+
+    private IEnumerable<MethodSymbol> RuntimeHelperMethods => new[]
+    {
+        _compilation.PrintInt,
+        _compilation.PrintFloat,
+        _compilation.PrintChar,
+        _compilation.PrintBool,
+        _compilation.PrintString,
+        _compilation.FormatInt,
+        _compilation.FormatFloat,
+        _compilation.FormatChar,
+        _compilation.FormatBool,
+        _compilation.FormatReference,
+        _compilation.RuntimeCharToString,
+        _compilation.RuntimeStringFormat,
+        _compilation.RuntimeArrayClear,
+        _compilation.RuntimeAssert,
+        _compilation.RuntimeDivZero,
+        _compilation.RuntimeStackOverflow,
+        _compilation.RuntimeNullRef,
+        _compilation.RuntimeIndexOutOfRange,
+    };
+
+    /// <summary>为所有被使用的方法生成字节码，返回 方法 → 方法体。</summary>
+    internal IReadOnlyDictionary<MethodSymbol, MethodBody> Emit(ProgramNode program)
+    {
+        _ = program;
+
+        // 入口最先登记，随后是运行时辅助方法：保证入口索引稳定。
+        var entry = _compilation.EntryPoint!;
+        Image.GetMethodIndex(entry);
+        if (_compilation.BoundMethodBodies.TryGetValue(entry, out var entryBody))
+        {
+            CompileMethod(entry, entryBody);
+        }
+
+        foreach (var helper in RuntimeHelperMethods)
+        {
+            Image.GetMethodIndex(helper);
+            EmitHelper(helper);
+        }
+
+        foreach (var pair in _compilation.BoundMethodBodies)
+        {
+            if (ReferenceEquals(pair.Key, entry) || pair.Key.IsIntrinsic)
+            {
+                continue;
+            }
+
+            Image.GetMethodIndex(pair.Key);
+            CompileMethod(pair.Key, pair.Value);
+        }
+
+        // 被引用但未生成体的方法（内建 string 方法、外部方法等）补一个合法的空体。
+        foreach (var method in Image.Methods.ToList())
+        {
+            if (!_bodies.ContainsKey(method))
+            {
+                _bodies[method] = CreateEmptyBody(method);
+            }
+        }
+
+        return _bodies;
+    }
+
+    private void CompileMethod(MethodSymbol method, SemanticAnalyzer.BoundMethod bound)
+    {
+        var body = new MethodEmitter(this, method, bound).Emit();
+        _bodies[method] = body;
+        method.CompiledBody = body;
+    }
+
+    private void EmitHelper(MethodSymbol helper)
+    {
+        var body = RuntimeHelpers.Emit(helper);
+        _bodies[helper] = body;
+        helper.CompiledBody = body;
+    }
+
+    /// <summary>生成合法的空方法体（直接返回，返回类型非 void 时返回默认值）。</summary>
+    internal MethodBody CreateEmptyBody(MethodSymbol method)
+    {
+        var instructions = method.ReturnType.IsVoid
+            ? new List<Instruction> { new(OpCode.Ret, 0, 0) }
+            : new List<Instruction> { new(OpCode.LdcNull, 0, 0), new(OpCode.RetVal, 0, 0) };
+
+        return new MethodBody
+        {
+            Name = method.QualifiedName,
+            ReturnType = method.ReturnType,
+            Parameters = method.Parameters,
+            IsStatic = method.IsStatic,
+            Instructions = instructions,
+            LocalSlotCount = 0,
+            MaxStack = 1,
+            ExceptionClauses = Array.Empty<ExceptionClause>(),
+        };
+    }
+
+    // ================================================================== 表达式器 ==================================================================
+
+    /// <summary>单个方法的发射器：指令缓存、跳转修补、行号、栈深度。</summary>
+    private sealed class MethodEmitter
+    {
+        private readonly CodeGenerator _owner;
+        private readonly MethodSymbol _method;
+        private readonly SemanticAnalyzer.BoundMethod _bound;
+        private readonly List<Instruction> _instructions = new();
+        private readonly Stack<LoopState> _loops = new();
+        private readonly List<ExceptionClause> _clauses = new();
+        private int _stackDepth;
+        private int _maxStack;
+        private int _line;
+        private int _tempSlotStart;
+
+        public MethodEmitter(CodeGenerator owner, MethodSymbol method, SemanticAnalyzer.BoundMethod bound)
+        {
+            _owner = owner;
+            _method = method;
+            _bound = bound;
+            _tempSlotStart = bound.LocalSlotCount;
+        }
+
+        private int CurrentOffset => _instructions.Count;
+
+        private sealed class LoopState
+        {
+            public int ContinueTarget { get; set; } = -1;
+
+            public List<int> BreakPatches { get; } = new();
+
+            public List<int> ContinuePatches { get; } = new();
+        }
+
+        public MethodBody Emit()
+        {
+            EmitBlock(_bound.Body);
+
+            // 任何方法都必须以一条终止指令结束；空方法体补 Ret（返回类型非 void 时补 LdcNull + RetVal）。
+            // 注意：Br 只是跳转，不是终止指令——控制流可能落到方法末尾。
+            var last = _instructions.Count > 0 ? _instructions[^1].OpCode : (OpCode?)null;
+            var terminates = last is OpCode.Ret or OpCode.RetVal or OpCode.Throw or OpCode.ThrowRuntime;
+            if (!terminates)
+            {
+                if (!_method.ReturnType.IsVoid)
+                {
+                    Emit(OpCode.LdcNull);
+                    Push(1);
+                    Emit(OpCode.RetVal);
+                    Pop(1);
+                }
+                else
+                {
+                    Emit(OpCode.Ret);
+                }
+            }
+
+            return new MethodBody
+            {
+                Name = _method.QualifiedName,
+                ReturnType = _method.ReturnType,
+                Parameters = _method.Parameters,
+                IsStatic = _method.IsStatic,
+                Instructions = _instructions,
+                LocalSlotCount = _tempSlotStart,
+                MaxStack = _maxStack + 2,
+                ExceptionClauses = _clauses,
+                SlotNames = _bound.SlotNames,
+            };
+        }
+
+        // ---------------------------------------------------------------- 指令与栈深度 ----------------------------------------------------------------
+
+        private int Emit(OpCode op, int operand = 0)
+        {
+            _instructions.Add(new Instruction(op, operand, _line));
+            return _instructions.Count - 1;
+        }
+
+        private int EmitBranch(OpCode op) => Emit(op, 0);
+
+        private void MarkLine(SourceSpan span)
+        {
+            if (span.Line > 0)
+            {
+                _line = span.Line;
+            }
+        }
+
+        private void Push(int slots)
+        {
+            _stackDepth += slots;
+            if (_stackDepth > _maxStack)
+            {
+                _maxStack = _stackDepth;
+            }
+        }
+
+        private void Pop(int slots) => _stackDepth = Math.Max(0, _stackDepth - slots);
+
+        private void Patch(int instructionIndex, int target)
+        {
+            var instruction = _instructions[instructionIndex];
+            _instructions[instructionIndex] = instruction with { Operand = target - (instructionIndex + 1) };
+        }
+
+        private int AllocateTemp(int slots)
+        {
+            var slot = _tempSlotStart;
+            _tempSlotStart += slots;
+            return slot;
+        }
+
+        // ---------------------------------------------------------------- 语句 ----------------------------------------------------------------
+
+        private void EmitBlock(BoundBlockStatement block)
+        {
+            foreach (var statement in block.Statements)
+            {
+                EmitStatement(statement);
+            }
+        }
+
+        private void EmitStatement(BoundStatement statement)
+        {
+            MarkLine(statement.Span);
+            switch (statement)
+            {
+                case BoundBlockStatement block:
+                    EmitBlock(block);
+                    return;
+
+                case BoundVariableDeclaration declaration:
+                    if (declaration.Initializer is not null)
+                    {
+                        EmitExpression(declaration.Initializer);
+                    }
+                    else
+                    {
+                        EmitDefaultValue(declaration.Variable.Type);
+                    }
+
+                    Emit(OpCode.StLoc, PackSlotWidth(declaration.Variable.Slot, declaration.Variable.Type.SlotCount));
+                    Pop(declaration.Variable.Type.SlotCount);
+                    return;
+
+                case BoundExpressionStatement expressionStatement:
+                    EmitDiscard(expressionStatement.Expression);
+                    return;
+
+                case BoundIfStatement ifStatement:
+                    EmitIf(ifStatement);
+                    return;
+
+                case BoundWhileStatement whileStatement:
+                    EmitWhile(whileStatement);
+                    return;
+
+                case BoundForStatement forStatement:
+                    EmitFor(forStatement);
+                    return;
+
+                case BoundForeachStatement foreachStatement:
+                    EmitForeach(foreachStatement);
+                    return;
+
+                case BoundReturnStatement returnStatement:
+                    EmitReturn(returnStatement);
+                    return;
+
+                case BoundBreakStatement:
+                    if (_loops.Count > 0)
+                    {
+                        _loops.Peek().BreakPatches.Add(EmitBranch(OpCode.Br));
+                    }
+
+                    return;
+
+                case BoundContinueStatement:
+                    if (_loops.Count > 0)
+                    {
+                        _loops.Peek().ContinuePatches.Add(EmitBranch(OpCode.Br));
+                    }
+
+                    return;
+
+                case BoundThrowStatement throwStatement:
+                    EmitExpression(throwStatement.Expression);
+                    Emit(OpCode.Throw);
+                    Pop(1);
+                    return;
+
+                case BoundTryStatement tryStatement:
+                    EmitTry(tryStatement);
+                    return;
+
+                default:
+                    _owner.Error(DiagnosticCodes.InvalidBytecode, "无法生成语句 " + statement.GetType().Name + " 的字节码。", statement.Span);
+                    return;
+            }
+        }
+
+        private void EmitDefaultValue(TypeSymbol type)
+        {
+            if (type.IsFloat)
+            {
+                Emit(OpCode.LdcR8, _owner.DoubleIndex(0.0));
+                Push(2);
+            }
+            else if (type.IsInt || type.IsChar || type.IsBool)
+            {
+                Emit(OpCode.LdcI4, 0);
+                Push(1);
+            }
+            else
+            {
+                Emit(OpCode.LdcNull);
+                Push(1);
+            }
+        }
+
+        private void EmitDiscard(BoundExpression expression)
+        {
+            EmitExpression(expression);
+            if (!expression.Type.IsVoid)
+            {
+                Emit(OpCode.Pop, expression.Type.SlotCount);
+                Pop(expression.Type.SlotCount);
+            }
+        }
+
+        private void EmitReturn(BoundReturnStatement statement)
+        {
+            if (statement.Expression is null)
+            {
+                Emit(OpCode.Ret);
+                return;
+            }
+
+            EmitExpression(statement.Expression);
+            Emit(OpCode.RetVal);
+            Pop(statement.Expression.Type.SlotCount);
+        }
+
+        private void EmitIf(BoundIfStatement statement)
+        {
+            EmitExpression(statement.Condition);
+            var elseBranch = EmitBranch(OpCode.BrFalse);
+
+            EmitStatement(statement.Then);
+
+            if (statement.Else is null)
+            {
+                Patch(elseBranch, CurrentOffset);
+                return;
+            }
+
+            var endBranch = EmitBranch(OpCode.Br);
+            Patch(elseBranch, CurrentOffset);
+            EmitStatement(statement.Else);
+            Patch(endBranch, CurrentOffset);
+        }
+
+        private void EmitWhile(BoundWhileStatement statement)
+        {
+            var conditionTarget = CurrentOffset;
+            EmitExpression(statement.Condition);
+            var exitBranch = EmitBranch(OpCode.BrFalse);
+
+            var loop = new LoopState { ContinueTarget = conditionTarget };
+            _loops.Push(loop);
+            EmitStatement(statement.Body);
+            _loops.Pop();
+
+            Patch(EmitBranch(OpCode.Br), conditionTarget);
+
+            var exitTarget = CurrentOffset;
+            Patch(exitBranch, exitTarget);
+            foreach (var index in loop.BreakPatches.Concat(loop.ContinuePatches))
+            {
+                Patch(index, exitTarget);
+            }
+        }
+
+        private void EmitFor(BoundForStatement statement)
+        {
+            if (statement.Initializer is not null)
+            {
+                EmitStatement(statement.Initializer);
+            }
+
+            var conditionTarget = CurrentOffset;
+            int? exitBranch = null;
+            if (statement.Condition is not null)
+            {
+                EmitExpression(statement.Condition);
+                exitBranch = EmitBranch(OpCode.BrFalse);
+            }
+
+            var loop = new LoopState();
+            _loops.Push(loop);
+            EmitStatement(statement.Body);
+            _loops.Pop();
+
+            var continueTarget = CurrentOffset;
+            if (statement.Increment is not null)
+            {
+                EmitDiscard(statement.Increment);
+            }
+
+            Patch(EmitBranch(OpCode.Br), conditionTarget);
+
+            var exitTarget = CurrentOffset;
+            if (exitBranch is { } branch)
+            {
+                Patch(branch, exitTarget);
+            }
+
+            foreach (var index in loop.BreakPatches)
+            {
+                Patch(index, exitTarget);
+            }
+
+            foreach (var index in loop.ContinuePatches)
+            {
+                Patch(index, continueTarget);
+            }
+        }
+
+        /// <summary>foreach 展开为 while 循环（$n 保存数组 / 字符串，$i 为隐藏下标）。</summary>
+        private void EmitForeach(BoundForeachStatement statement)
+        {
+            var iterableSlot = AllocateTemp(1);
+            EmitExpression(statement.Iterable);
+            Emit(OpCode.StLoc, iterableSlot);
+            Pop(1);
+
+            Emit(OpCode.LdcI4, 0);
+            Push(1);
+            Emit(OpCode.StLoc, statement.IndexVariable.Slot);
+            Pop(1);
+
+            var conditionTarget = CurrentOffset;
+            Emit(OpCode.LdLoc, statement.IndexVariable.Slot);
+            Push(1);
+            Emit(OpCode.LdLoc, iterableSlot);
+            Push(1);
+            Emit(OpCode.LdLen);
+            Pop(1);
+            Push(1);
+            Emit(OpCode.CltI4);
+            Pop(2);
+            Push(1);
+            var exitBranch = EmitBranch(OpCode.BrFalse);
+
+            Emit(OpCode.LdLoc, iterableSlot);
+            Push(1);
+            Emit(OpCode.LdLoc, statement.IndexVariable.Slot);
+            Push(1);
+            Emit(OpCode.LdElem, Math.Max(1, statement.Variable.Type.SlotCount));
+            Pop(2);
+            Push(statement.Variable.Type.SlotCount);
+            Emit(OpCode.StLoc, PackSlotWidth(statement.Variable.Slot, statement.Variable.Type.SlotCount));
+            Pop(statement.Variable.Type.SlotCount);
+
+            var loop = new LoopState();
+            _loops.Push(loop);
+            EmitStatement(statement.Body);
+            _loops.Pop();
+
+            var continueTarget = CurrentOffset;
+            Emit(OpCode.LdLoc, statement.IndexVariable.Slot);
+            Push(1);
+            Emit(OpCode.LdcI4, 1);
+            Push(1);
+            Emit(OpCode.AddI4);
+            Pop(2);
+            Push(1);
+            Emit(OpCode.StLoc, statement.IndexVariable.Slot);
+            Pop(1);
+
+            Patch(EmitBranch(OpCode.Br), conditionTarget);
+
+            var exitTarget = CurrentOffset;
+            Patch(exitBranch, exitTarget);
+            foreach (var index in loop.BreakPatches)
+            {
+                Patch(index, exitTarget);
+            }
+
+            foreach (var index in loop.ContinuePatches)
+            {
+                Patch(index, continueTarget);
+            }
+        }
+
+        /// <summary>try / catch / finally 的展开（见方法注释）。</summary>
+        private void EmitTry(BoundTryStatement statement)
+        {
+            var tryStart = CurrentOffset;
+            EmitBlock(statement.TryBlock);
+            var tryEnd = CurrentOffset;
+
+            if (statement.FinallyBlock is not null)
+            {
+                EmitBlock(statement.FinallyBlock);
+            }
+
+            if (statement.CatchBlock is null)
+            {
+                return;
+            }
+
+            var skipCatch = EmitBranch(OpCode.Br);
+            var catchStart = CurrentOffset;
+            var catchSlot = statement.CatchVariable?.Slot ?? AllocateTemp(1);
+            Emit(OpCode.Catch, catchSlot);
+            EmitBlock(statement.CatchBlock);
+            if (statement.FinallyBlock is not null)
+            {
+                EmitBlock(statement.FinallyBlock);
+            }
+
+            _clauses.Add(new ExceptionClause
+            {
+                Kind = ExceptionClauseKind.Catch,
+                Start = tryStart,
+                End = tryEnd,
+                HandlerOffset = catchStart,
+            });
+
+            Patch(skipCatch, CurrentOffset);
+        }
+
+        private void EmitPrint(BoundPrintExpression print)
+        {
+            if (print.Value is not null)
+            {
+                EmitExpression(print.Value);
+                Emit(OpCode.Print, (int)ValueKindOf(print.Value.Type));
+                Pop(print.Value.Type.SlotCount);
+            }
+
+            if (print.Newline)
+            {
+                Emit(OpCode.Println);
+            }
+        }
+
+        private static ValueKindCode ValueKindOf(TypeSymbol type) => CodeGenerator.ValueKindOf(type);
+
+        // ---------------------------------------------------------------- 表达式 ----------------------------------------------------------------
+
+        private void EmitExpression(BoundExpression expression)
+        {
+            switch (expression)
+            {
+                case BoundLiteralExpression literal:
+                    EmitLiteral(literal);
+                    return;
+
+                case BoundStringLiteralExpression stringLiteral:
+                    Emit(OpCode.LdcString, _owner.StringIndex(stringLiteral.Value));
+                    Push(1);
+                    return;
+
+                case BoundNullExpression:
+                    Emit(OpCode.LdcNull);
+                    Push(1);
+                    return;
+
+                case BoundLocalReadExpression local:
+                    Emit(OpCode.LdLoc, PackSlotWidth(local.Variable.Slot, local.Variable.Type.SlotCount));
+                    Push(local.Variable.Type.SlotCount);
+                    return;
+
+                case BoundThisExpression:
+                    Emit(OpCode.LdThis);
+                    Push(1);
+                    return;
+
+                case BoundAssignmentExpression assignment:
+                    EmitAssignment(assignment);
+                    return;
+
+                case BoundCompoundAssignmentExpression compound:
+                    EmitCompoundAssignment(compound);
+                    return;
+
+                case BoundIncrementExpression increment:
+                    EmitCompoundAssignment(new BoundCompoundAssignmentExpression
+                    {
+                        Target = increment.Target,
+                        Operator = increment.Operator,
+                        Value = increment.Value,
+                        Type = increment.Type,
+                        Span = increment.Span,
+                    });
+                    return;
+
+                case BoundFieldReadExpression fieldRead:
+                    EmitExpression(fieldRead.Receiver);
+                    Emit(OpCode.LdFld, fieldRead.Field.Slot);
+                    Pop(1);
+                    Push(fieldRead.Field.Type.SlotCount);
+                    return;
+
+                case BoundStaticFieldReadExpression staticRead:
+                    Emit(OpCode.LdSfld, staticRead.Field.StaticSlot);
+                    Push(staticRead.Field.Type.SlotCount);
+                    return;
+
+                case BoundArrayLengthExpression length:
+                    EmitExpression(length.Array);
+                    Emit(OpCode.LdLen);
+                    Pop(1);
+                    Push(1);
+                    return;
+
+                case BoundArrayIndexExpression index:
+                    EmitExpression(index.Array);
+                    EmitExpression(index.Index);
+                    Emit(OpCode.LdElem, Math.Max(1, index.Type.SlotCount));
+                    Pop(2);
+                    Push(index.Type.SlotCount);
+                    return;
+
+                case BoundUnaryExpression unary:
+                    EmitExpression(unary.Operand);
+                    Emit(UnaryOpCode(unary.Operator));
+                    if (expression.Type.SlotCount != unary.Operand.Type.SlotCount)
+                    {
+                        Pop(unary.Operand.Type.SlotCount);
+                        Push(expression.Type.SlotCount);
+                    }
+
+                    return;
+
+                case BoundBinaryExpression binary:
+                    EmitBinary(binary);
+                    return;
+
+                case BoundCallExpression call:
+                    EmitCall(call);
+                    return;
+
+                case BoundNewObjectExpression newObject:
+                    EmitNewObject(newObject);
+                    return;
+
+                case BoundNewArrayExpression newArray:
+                    EmitExpression(newArray.Length);
+                    // 操作数 = 元素槽数（float 为 2），运行时据此分配数据槽。
+                    Emit(OpCode.NewArr, newArray.Type.ElementType?.SlotCount ?? 1);
+                    Pop(1);
+                    Push(1);
+                    return;
+
+                case BoundConversionExpression conversion:
+                    EmitConversion(conversion);
+                    return;
+
+                case BoundIsExpression isExpression:
+                    EmitExpression(isExpression.Operand);
+                    Emit(OpCode.IsInst, _owner.TypeIndex(isExpression.TargetType));
+                    Pop(1);
+                    Push(1);
+                    return;
+
+                case BoundPrintExpression print:
+                    EmitPrint(print);
+                    return;
+
+                default:
+                    _owner.Error(DiagnosticCodes.InvalidBytecode, "无法生成表达式 " + expression.GetType().Name + " 的字节码。", expression.Span);
+                    return;
+            }
+        }
+
+        private void EmitLiteral(BoundLiteralExpression literal)
+        {
+            switch (literal.Value)
+            {
+                case null:
+                    Emit(OpCode.LdcNull);
+                    Push(1);
+                    return;
+                case int i:
+                    Emit(OpCode.LdcI4, i);
+                    Push(1);
+                    return;
+                case bool b:
+                    Emit(OpCode.LdcBool, b ? 1 : 0);
+                    Push(1);
+                    return;
+                case char c:
+                    Emit(OpCode.LdcChar, c);
+                    Push(1);
+                    return;
+                case double d:
+                    Emit(OpCode.LdcR8, _owner.DoubleIndex(d));
+                    Push(2);
+                    return;
+                default:
+                    _owner.Error(DiagnosticCodes.InvalidBytecode, "无法编码的字面量类型 " + literal.Value.GetType().Name + "。", literal.Span);
+                    return;
+            }
+        }
+
+        private void EmitBinary(BoundBinaryExpression binary)
+        {
+            var kind = binary.Operator.Kind;
+            if (kind is BinaryKind.LogicalAnd or BinaryKind.LogicalOr)
+            {
+                var isAnd = kind == BinaryKind.LogicalAnd;
+                EmitExpression(binary.Left);
+                var branch = EmitBranch(isAnd ? OpCode.BrFalse : OpCode.BrTrue);
+                EmitExpression(binary.Right);
+                Patch(branch, CurrentOffset);
+                Pop(1);
+                return;
+            }
+
+            if (kind == BinaryKind.Coalesce)
+            {
+                EmitExpression(binary.Left);
+                Emit(OpCode.Dup, 1);
+                Push(1);
+                var done = EmitBranch(OpCode.BrTrue);
+                EmitExpression(binary.Right);
+                Patch(done, CurrentOffset);
+                Pop(1);
+                return;
+            }
+
+            EmitExpression(binary.Left);
+            EmitExpression(binary.Right);
+            Emit(BinaryOpCode(kind));
+            Pop(binary.Left.Type.SlotCount + binary.Right.Type.SlotCount);
+            Push(binary.Type.SlotCount);
+        }
+
+        private static OpCode UnaryOpCode(UnaryKind kind) => kind switch
+        {
+            UnaryKind.NegateInt => OpCode.NegI4,
+            UnaryKind.NegateFloat => OpCode.NegF8,
+            UnaryKind.LogicalNot => OpCode.Not,
+            UnaryKind.BitwiseNotInt => OpCode.NotI4,
+            _ => OpCode.Nop,
+        };
+
+        private static OpCode BinaryOpCode(BinaryKind kind) => kind switch
+        {
+            BinaryKind.AddInt => OpCode.AddI4,
+            BinaryKind.SubtractInt => OpCode.SubI4,
+            BinaryKind.MultiplyInt => OpCode.MulI4,
+            BinaryKind.DivideInt => OpCode.DivI4,
+            BinaryKind.ModuloInt => OpCode.RemI4,
+            BinaryKind.BitwiseAndInt => OpCode.AndI4,
+            BinaryKind.BitwiseOrInt => OpCode.OrI4,
+            BinaryKind.BitwiseXorInt => OpCode.XorI4,
+            BinaryKind.ShiftLeftInt => OpCode.ShlI4,
+            BinaryKind.ShiftRightInt => OpCode.ShrI4,
+            BinaryKind.EqualInt => OpCode.CeqI4,
+            BinaryKind.NotEqualInt => OpCode.CneI4,
+            BinaryKind.LessInt => OpCode.CltI4,
+            BinaryKind.LessEqualInt => OpCode.CleI4,
+            BinaryKind.GreaterInt => OpCode.CgtI4,
+            BinaryKind.GreaterEqualInt => OpCode.CgeI4,
+            BinaryKind.EqualBool => OpCode.CeqI4,
+            BinaryKind.NotEqualBool => OpCode.CneI4,
+            BinaryKind.EqualReference => OpCode.CeqRef,
+            BinaryKind.NotEqualReference => OpCode.CneRef,
+            BinaryKind.AddFloat => OpCode.AddF8,
+            BinaryKind.SubtractFloat => OpCode.SubF8,
+            BinaryKind.MultiplyFloat => OpCode.MulF8,
+            BinaryKind.DivideFloat => OpCode.DivF8,
+            BinaryKind.ModuloFloat => OpCode.RemF8,
+            BinaryKind.PowerFloat => OpCode.PowF8,
+            BinaryKind.EqualFloat => OpCode.CeqF8,
+            BinaryKind.NotEqualFloat => OpCode.CneF8,
+            BinaryKind.LessFloat => OpCode.CltF8,
+            BinaryKind.LessEqualFloat => OpCode.CleF8,
+            BinaryKind.GreaterFloat => OpCode.CgtF8,
+            BinaryKind.GreaterEqualFloat => OpCode.CgeF8,
+            _ => OpCode.Nop,
+        };
+
+        // ---------------------------------------------------------------- 赋值 ----------------------------------------------------------------
+
+        private void EmitAssignment(BoundAssignmentExpression assignment)
+        {
+            var valueSlots = assignment.Value.Type.SlotCount;
+            switch (assignment.Target)
+            {
+                case BoundLocalReadExpression local:
+                    EmitExpression(assignment.Value);
+                    Emit(OpCode.Dup, valueSlots);
+                    Push(valueSlots);
+                    Emit(OpCode.StLoc, PackSlotWidth(local.Variable.Slot, valueSlots));
+                    Pop(valueSlots);
+                    return;
+
+                case BoundFieldReadExpression field:
+                    EmitExpression(field.Receiver);
+                    Emit(OpCode.Dup, 1);
+                    Push(1);
+                    EmitExpression(assignment.Value);
+                    Emit(OpCode.StFld, field.Field.Slot);
+                    Pop(1 + valueSlots);
+                    Emit(OpCode.LdFld, field.Field.Slot);
+                    Pop(1);
+                    Push(field.Field.Type.SlotCount);
+                    return;
+
+                case BoundStaticFieldReadExpression staticField:
+                    EmitExpression(assignment.Value);
+                    Emit(OpCode.Dup, valueSlots);
+                    Push(valueSlots);
+                    Emit(OpCode.StSfld, staticField.Field.StaticSlot);
+                    Pop(valueSlots);
+                    return;
+
+                case BoundArrayIndexExpression index:
+                    EmitExpression(index.Array);
+                    EmitExpression(index.Index);
+                    Emit(OpCode.Dup2);
+                    Push(2);
+                    EmitExpression(assignment.Value);
+                    Emit(OpCode.StElem, Math.Max(1, index.Type.SlotCount));
+                    Pop(2 + valueSlots);
+                    Emit(OpCode.LdElem, Math.Max(1, index.Type.SlotCount));
+                    Pop(2);
+                    Push(index.Type.SlotCount);
+                    return;
+
+                case BoundCallExpression call when call.Method.IsAccessor && call.Method.AccessorFor?.Setter is { } setter && call.Receiver is not null:
+                    // 属性赋值：先压接收者，再压实参（调用约定是接收者在实参之下）。
+                    EmitExpression(call.Receiver);
+                    Emit(OpCode.CheckNotNull);
+                    EmitExpression(assignment.Value);
+                    Emit(OpCode.CallVirt, _owner.MethodIndex(setter));
+                    Pop(valueSlots + 1);
+                    return;
+
+                default:
+                    _owner.Error(DiagnosticCodes.InvalidBytecode, "无法为赋值目标生成字节码。", assignment.Span);
+                    return;
+            }
+        }
+
+        private void EmitCompoundAssignment(BoundCompoundAssignmentExpression compound)
+        {
+            var resultSlots = compound.Type.SlotCount;
+            var valueSlots = compound.Value.Type.SlotCount;
+            var op = BinaryOpCode(compound.Operator.Kind);
+
+            switch (compound.Target)
+            {
+                case BoundLocalReadExpression local:
+                    Emit(OpCode.LdLoc, PackSlotWidth(local.Variable.Slot, local.Variable.Type.SlotCount));
+                    Push(local.Variable.Type.SlotCount);
+                    EmitExpression(compound.Value);
+                    Emit(op);
+                    Pop(local.Variable.Type.SlotCount + valueSlots);
+                    Push(resultSlots);
+                    Emit(OpCode.Dup, resultSlots);
+                    Push(resultSlots);
+                    Emit(OpCode.StLoc, PackSlotWidth(local.Variable.Slot, valueSlots));
+                    Pop(resultSlots);
+                    return;
+
+                case BoundFieldReadExpression field:
+                    EmitExpression(field.Receiver);
+                    Emit(OpCode.Dup, 1);
+                    Push(1);
+                    Emit(OpCode.LdFld, field.Field.Slot);
+                    Pop(1);
+                    Push(field.Field.Type.SlotCount);
+                    EmitExpression(compound.Value);
+                    Emit(op);
+                    Pop(field.Field.Type.SlotCount + valueSlots);
+                    Push(resultSlots);
+                    Emit(OpCode.StFld, field.Field.Slot);
+                    Pop(1 + resultSlots);
+                    Push(resultSlots);
+                    return;
+
+                case BoundStaticFieldReadExpression staticField:
+                    Emit(OpCode.LdSfld, staticField.Field.StaticSlot);
+                    Push(staticField.Field.Type.SlotCount);
+                    EmitExpression(compound.Value);
+                    Emit(op);
+                    Pop(staticField.Field.Type.SlotCount + valueSlots);
+                    Push(resultSlots);
+                    Emit(OpCode.Dup, resultSlots);
+                    Push(resultSlots);
+                    Emit(OpCode.StSfld, staticField.Field.StaticSlot);
+                    Pop(resultSlots);
+                    return;
+
+                case BoundArrayIndexExpression index:
+                    EmitExpression(index.Array);
+                    EmitExpression(index.Index);
+                    Emit(OpCode.Dup2);
+                    Push(2);
+                    Emit(OpCode.LdElem, Math.Max(1, index.Type.SlotCount));
+                    Pop(2);
+                    Push(index.Type.SlotCount);
+                    EmitExpression(compound.Value);
+                    Emit(op);
+                    Pop(index.Type.SlotCount + valueSlots);
+                    Push(resultSlots);
+                    Emit(OpCode.StElem, Math.Max(1, index.Type.SlotCount));
+                    Pop(2 + resultSlots);
+                    Push(resultSlots);
+                    return;
+
+                default:
+                    _owner.Error(DiagnosticCodes.InvalidBytecode, "复合赋值目标不可生成代码。", compound.Span);
+                    return;
+            }
+        }
+
+        // ---------------------------------------------------------------- 调用与对象 ----------------------------------------------------------------
+
+        private void EmitCall(BoundCallExpression call)
+        {
+            var isInstance = call.Receiver is not null;
+            var operandSlots = call.Arguments.Sum(a => a.Type.SlotCount) + (isInstance ? 1 : 0);
+
+            if (isInstance)
+            {
+                EmitExpression(call.Receiver!);
+                Emit(OpCode.CheckNotNull);
+            }
+
+            foreach (var argument in call.Arguments)
+            {
+                EmitExpression(argument);
+            }
+
+            // $string_format(template, a1..aN) 直接映射到虚拟机的 StringFormat 指令（操作数为参数个数）。
+            if (ReferenceEquals(call.Method, _owner.Compilation.RuntimeStringFormat))
+            {
+                Emit(OpCode.StringFormat, call.Arguments.Count - 1);
+                Pop(operandSlots);
+                if (!call.Method.ReturnType.IsVoid)
+                {
+                    Push(call.Method.ReturnType.SlotCount);
+                }
+
+                return;
+            }
+
+            if (call.Method.IsStatic)
+            {
+                Emit(OpCode.Call, _owner.MethodIndex(call.Method));
+            }
+            else if (call.IsVirtualCall && call.Method.VirtualSlot >= 0)
+            {
+                Emit(OpCode.CallSlot, call.Method.VirtualSlot);
+            }
+            else
+            {
+                Emit(OpCode.CallVirt, _owner.MethodIndex(call.Method));
+            }
+
+            Pop(operandSlots);
+            if (!call.Method.ReturnType.IsVoid)
+            {
+                Push(call.Method.ReturnType.SlotCount);
+            }
+        }
+
+        private void EmitNewObject(BoundNewObjectExpression newObject)
+        {
+            // 经典 .NET 语义：先压入构造函数实参，NewObj 分配对象、把接收者插到实参之下并直接执行构造函数，
+            // 构造完成后栈上只剩对象引用。
+            foreach (var argument in newObject.Arguments)
+            {
+                EmitExpression(argument);
+            }
+
+            var argumentSlots = newObject.Arguments.Sum(a => a.Type.SlotCount);
+            Emit(OpCode.NewObj, _owner.MethodIndex(newObject.Class.Constructor!));
+            Pop(argumentSlots);
+            Push(1);
+
+            foreach (var initializer in newObject.Initializers)
+            {
+                Emit(OpCode.Dup, 1);
+                Push(1);
+                EmitExpression(initializer.Value);
+                if (initializer.Target is BoundFieldReadExpression field)
+                {
+                    Emit(OpCode.StFld, field.Field.Slot);
+                    Pop(1 + initializer.Value.Type.SlotCount);
+                }
+                else
+                {
+                    _owner.Error(DiagnosticCodes.InvalidBytecode, "对象初始化器目标必须是字段。", initializer.Span);
+                    Pop(initializer.Value.Type.SlotCount);
+                }
+            }
+        }
+
+        private void EmitConversion(BoundConversionExpression conversion)
+        {
+            EmitExpression(conversion.Operand);
+            var from = conversion.Operand.Type;
+            var to = conversion.Type;
+
+            switch (conversion.Kind)
+            {
+                case ConversionKind.IntToFloat:
+                    Emit(OpCode.ConvI4F8);
+                    Pop(from.SlotCount);
+                    Push(to.SlotCount);
+                    return;
+
+                case ConversionKind.FloatToInt:
+                    Emit(OpCode.ConvF8I4);
+                    Pop(from.SlotCount);
+                    Push(to.SlotCount);
+                    return;
+
+                case ConversionKind.CharToInt:
+                case ConversionKind.IntToChar:
+                    // char 与 int 在求值栈上都占一个槽位，且 char 以整数保存。
+                    return;
+
+                default:
+                    Emit(OpCode.Conv, (int)ToConversionOp(conversion.Kind) | _owner.TypeIndex(to) << 8);
+                    Pop(from.SlotCount);
+                    Push(to.SlotCount);
+                    return;
+            }
+        }
+
+        private static ConversionOp ToConversionOp(ConversionKind kind) => kind switch
+        {
+            ConversionKind.CastArray => ConversionOp.CastArray,
+            ConversionKind.AsReference => ConversionOp.AsReference,
+            _ => ConversionOp.CastReference,
+        };
+    }
+
+    // ================================================================== 运行时辅助方法 ==================================================================
+
+    /// <summary>生成 $print_*、$assert、运行时异常方法的方法体（其余由虚拟机直接实现）。</summary>
+    private static class RuntimeHelpers
+    {
+        internal static MethodBody Emit(MethodSymbol method)
+        {
+            var instructions = new List<Instruction>();
+            void Add(OpCode op, int operand = 0) => instructions.Add(new Instruction(op, operand, 0));
+
+            switch (method.Intrinsic)
+            {
+                case IntrinsicKind.PrintInt:
+                    Add(OpCode.LdArg, 0);
+                    Add(OpCode.Print, (int)ValueKindCode.Int);
+                    Add(OpCode.Ret);
+                    break;
+                case IntrinsicKind.PrintFloat:
+                    Add(OpCode.LdArg, 0);
+                    Add(OpCode.Print, (int)ValueKindCode.Float);
+                    Add(OpCode.Ret);
+                    break;
+                case IntrinsicKind.PrintChar:
+                    Add(OpCode.LdArg, 0);
+                    Add(OpCode.Print, (int)ValueKindCode.Char);
+                    Add(OpCode.Ret);
+                    break;
+                case IntrinsicKind.PrintBool:
+                    Add(OpCode.LdArg, 0);
+                    Add(OpCode.Print, (int)ValueKindCode.Bool);
+                    Add(OpCode.Ret);
+                    break;
+                case IntrinsicKind.PrintString:
+                    Add(OpCode.LdArg, 0);
+                    Add(OpCode.Print, (int)ValueKindCode.String);
+                    Add(OpCode.Ret);
+                    break;
+                case IntrinsicKind.Assert:
+                    Add(OpCode.LdArg, 0);
+                    Add(OpCode.Assert);
+                    Add(OpCode.Ret);
+                    break;
+                case IntrinsicKind.DivZero:
+                    Add(OpCode.ThrowRuntime, (int)RuntimeExceptionKind.DivideByZero);
+                    break;
+                case IntrinsicKind.StackOverflow:
+                    Add(OpCode.ThrowRuntime, (int)RuntimeExceptionKind.StackOverflow);
+                    break;
+                case IntrinsicKind.NullReference:
+                    Add(OpCode.ThrowRuntime, (int)RuntimeExceptionKind.NullReference);
+                    break;
+                case IntrinsicKind.IndexOutOfRange:
+                    Add(OpCode.ThrowRuntime, (int)RuntimeExceptionKind.IndexOutOfRange);
+                    break;
+                default:
+                    Add(OpCode.Ret);
+                    break;
+            }
+
+            return new MethodBody
+            {
+                Name = method.QualifiedName,
+                ReturnType = method.ReturnType,
+                Parameters = method.Parameters,
+                IsStatic = true,
+                Instructions = instructions,
+                LocalSlotCount = method.Parameters.Sum(p => p.Type.SlotCount),
+                MaxStack = 4,
+                ExceptionClauses = Array.Empty<ExceptionClause>(),
+            };
+        }
+    }
+}
