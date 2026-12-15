@@ -25,6 +25,13 @@ public sealed partial class VirtualMachine
             frame.Pc++;
             _instructionCount++;
 
+            // 记录当前指令的行号：异常传播会清空调用栈，之后 CurrentLocation() 无法再从帧取行号。
+            // 编译器合成的方法（如 $div_zero）SourceLine 为 0，此时沿用调用方的行号。
+            if (instruction.SourceLine > 0)
+            {
+                _currentSourceLine = instruction.SourceLine;
+            }
+
             if (_options.Trace)
             {
                 _options.Output.WriteLine("[trace] #" + _instructionCount + " " + frame.Method.Name + " pc=" + (frame.Pc - 1) + " " + instruction.OpCode + " " + instruction.Operand + " sp=" + _sp);
@@ -1227,6 +1234,9 @@ public sealed partial class VirtualMachine
     /// </summary>
     private void ThrowException(ObjectRef exception)
     {
+        // 先保存调用栈快照：下面的循环会逐帧弹出，之后就无法再还原抛出点。
+        var trace = GetStackTrace().Select(f => f.Method.Name + ":" + f.Line).ToList();
+
         while (_callStack.Count > 0)
         {
             var frame = Top;
@@ -1244,7 +1254,7 @@ public sealed partial class VirtualMachine
             _sp = frame.StackBase;
         }
 
-        throw new UncaughtExceptionSignal(GetExceptionMessage(exception));
+        throw new UncaughtExceptionSignal(GetExceptionMessage(exception), trace);
     }
 
     private static ExceptionClause? FindCatchHandler(ExecutableMethod method, int offset)

@@ -135,9 +135,12 @@
 - 异常处理表 `ExceptionClause`（区间 + handler 偏移）。
 - 抛出时自内向外查找 handler；无 handler 则清空调用栈并转成用户诊断。
 - `exception` 类型带 `Message`；`string` 提供 12 个常用方法，由虚拟机内联执行。
+- 未捕获异常的诊断定位：取指时记录源码行号，异常对象携带弹栈前的调用栈快照，
+  避免清栈后只能报 line 1（见 [known-issues.md](known-issues.md)）。
 
 **验证**：`TryCatchHandlesIndexOutOfRange`、`TryCatchHandlesDivideByZero`、
-`UserThrownExceptionCarriesMessage`、`ExceptionMessageIsAString` 等用例。
+`UserThrownExceptionCarriesMessage`、`ExceptionMessageIsAString`、
+`RuntimeErrorReportsThrowingStatementLine`、`UncaughtExceptionKeepsThrowSiteLineAndCallStack` 等用例。
 
 ---
 
@@ -162,7 +165,7 @@
 > 原 GC 缺陷正是因为缺少「多轮回收 + 长期存活对象」的组合用例而漏网，现已补上。
 
 ```
-Passed: 114, Failed: 0, Skipped: 0, Total: 114
+Passed: 116, Failed: 0, Skipped: 0, Total: 116
 ```
 
 测试分布：
@@ -173,12 +176,12 @@ Passed: 114, Failed: 0, Skipped: 0, Total: 114
 | `ParserTests` | 10 | 语法与错误恢复 |
 | `SemanticTests` | 14 | 类型检查、作用域、诊断码 |
 | `BytecodeTests` | 10 | 指令流不变量 |
-| `VirtualMachineTests` | 25 | 端到端语义 |
+| `VirtualMachineTests` | 27 | 端到端语义（含错误行号与调用栈） |
 | `GarbageCollectorTests` | 10 | GC（含多轮回收回归） |
 | `DebuggerTests` | 11 | 调试 |
 | `RegressionTests` | 18 | 已修复缺陷回归 |
 | `SampleTests` | 8 | 示例程序 |
-| **合计** | **114** | |
+| **合计** | **116** | |
 
 运行方式：
 

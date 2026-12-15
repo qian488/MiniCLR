@@ -302,6 +302,45 @@ public class VirtualMachineTests
         Assert.That(output, Is.Empty);
     }
 
+    /// <summary>回归：运行时错误应指向触发异常的语句，而不是统一的入口行 1。</summary>
+    [Test]
+    public void RuntimeErrorReportsThrowingStatementLine()
+    {
+        var (_, _, runtime) = TestHost.RunWithVm("""
+            int a = 1;
+            int b = 2;
+            print(10 / (a - a));
+            """);
+
+        Assert.That(runtime.Success, Is.False);
+        var error = runtime.Diagnostics.First(d => d.Severity == MiniCLR.Core.Diagnostics.DiagnosticSeverity.Error);
+        Assert.That(error.Span.StartLine, Is.EqualTo(3), "除零应定位到第 3 行");
+    }
+
+    /// <summary>回归：跨方法抛出的异常仍指向最初抛出点，且调用栈快照保留各帧行号。</summary>
+    [Test]
+    public void UncaughtExceptionKeepsThrowSiteLineAndCallStack()
+    {
+        var (_, _, runtime) = TestHost.RunWithVm("""
+            class C {
+              void Inner() { int[] a = new int[1]; print(a[7]); }
+              void Outer() { Inner(); }
+            }
+            C c = new C();
+            c.Outer();
+            """);
+
+        Assert.That(runtime.Success, Is.False);
+        var error = runtime.Diagnostics.First(d => d.Severity == MiniCLR.Core.Diagnostics.DiagnosticSeverity.Error);
+        Assert.That(error.Span.StartLine, Is.EqualTo(2), "异常应在 Inner 的第 2 行触发");
+
+        var stackInfo = runtime.Diagnostics.FirstOrDefault(d => d.Message.StartsWith("调用栈："));
+        Assert.That(stackInfo, Is.Not.Null, "应保留弹栈前的调用栈快照");
+        Assert.That(stackInfo!.Message, Does.Contain("Inner:2"));
+        Assert.That(stackInfo.Message, Does.Contain("Outer:3"));
+        Assert.That(stackInfo.Message, Does.Contain("<main>:6"));
+    }
+
     [Test]
     public void CharAndBoolPrintWithExpectedShape()
     {

@@ -131,7 +131,9 @@ while (调用栈非空)
   `Frame.SlotBase` 指向接收者位置。
 - **返回**：`ReturnFromFrame` 把返回值搬到调用方的栈基址，并恢复 `_sp`。
 - **异常**：`ThrowException` 从当前帧向外查找 `ExceptionClause`，找到则跳到 handler 并把异常压栈；
-  找不到则清空调用栈并抛出 `UncaughtExceptionSignal`，由 `Run()` 转成用户可见诊断。
+  找不到则抛出 `UncaughtExceptionSignal` 并清空调用栈，由 `Run()` 转成用户可见诊断。
+  为了在清栈后仍能定位错误，解释循环在取指时记录当前源码行号，异常对象携带弹栈前的
+  调用栈快照（方法名 + 行号）。
 - **内建方法**：`ExecutableMethod.Intrinsic` 非 `None` 时不进入新帧，由 `ExecuteIntrinsic`
   直接处理（字符串方法、`$format_*`、`exception.Message` 等）。
 - **静态初始化**：`Run()` 启动时执行所有 `.cctor`（每个一次）。

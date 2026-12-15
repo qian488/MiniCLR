@@ -105,7 +105,7 @@ MiniCLR.sln
 │   ├── MiniCLR.Vm/        虚拟机：指令分发、求值栈、调用栈、内建方法
 │   ├── MiniCLR.Debugger/  调试器：断点、单步、变量与调用栈检查
 │   └── MiniCLR.Cli/       命令行工具 miniclr
-├── tests/MiniCLR.Tests/   114 个 NUnit 测试
+├── tests/MiniCLR.Tests/   116 个 NUnit 测试
 ├── tools/MiniCLR.TestRunner/  进程内 NUnit 运行器（见「测试」一节）
 ├── samples/*.mc           示例程序
 ├── docs/                  架构、语言参考、字节码参考、开发路线
@@ -155,7 +155,7 @@ pwsh ./run-tests.ps1 -NoBuild              # 跳过构建
 ```
 
 ```
-Passed: 114, Failed: 0, Skipped: 0, Total: 114
+Passed: 116, Failed: 0, Skipped: 0, Total: 116
 ```
 
 覆盖范围：词法、语法与错误恢复、语义检查与诊断码、字节码不变量、端到端执行、

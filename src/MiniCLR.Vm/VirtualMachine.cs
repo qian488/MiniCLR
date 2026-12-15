@@ -375,14 +375,13 @@ public sealed partial class VirtualMachine : IGcRoots
                 CurrentLocation(),
                 CompilationStage.Execution));
 
-            // 追加调用栈信息，便于定位。
-            var trace = GetStackTrace();
-            if (trace.Count > 1)
+            // 调用栈在抛出时已清空，使用异常携带的快照（由内向外）。
+            if (signal.StackTrace.Count > 1)
             {
                 diagnostics.Add(new Diagnostic(
                     DiagnosticCodes.UncaughtException,
                     DiagnosticSeverity.Info,
-                    "调用栈：" + string.Join(" <- ", trace.Select(f => f.Method.Name)),
+                    "调用栈：" + string.Join(" <- ", signal.StackTrace),
                     CurrentLocation(),
                     CompilationStage.Execution));
             }
@@ -430,9 +429,20 @@ public sealed partial class VirtualMachine : IGcRoots
         return new Diagnostic(code, DiagnosticSeverity.Error, ex.Message, CurrentLocation(), CompilationStage.Execution);
     }
 
-    /// <summary>当前执行位置（行号取自当前帧的指令）。</summary>
+    /// <summary>
+    /// 最近一条已取指令的源码行号（0 表示尚未取指）。在解释循环取指后立即记录，
+    /// 这样异常传播清空调用栈后，诊断仍能指向触发异常的语句。
+    /// </summary>
+    private int _currentSourceLine;
+
+    /// <summary>当前执行位置：优先使用取指时记录的行号，否则取当前帧的指令行号。</summary>
     private SourceSpan CurrentLocation()
     {
+        if (_currentSourceLine > 0)
+        {
+            return new SourceSpan(0, 0, _currentSourceLine, 1);
+        }
+
         if (_callStack.Count == 0)
         {
             return SourceSpan.None;
@@ -536,11 +546,15 @@ public sealed class VmRuntimeException : Exception
     public RuntimeExceptionKind Kind { get; }
 }
 
-/// <summary>未捕获异常信号（携带消息，由入口处转为诊断）。</summary>
+/// <summary>未捕获异常信号（携带消息与弹栈前的调用栈快照，由入口处转为诊断）。</summary>
 internal sealed class UncaughtExceptionSignal : Exception
 {
-    public UncaughtExceptionSignal(string message)
+    public UncaughtExceptionSignal(string message, IReadOnlyList<string> stackTrace)
         : base(message)
     {
+        StackTrace = stackTrace;
     }
+
+    /// <summary>由内向外的方法名（含行号）快照。</summary>
+    public IReadOnlyList<string> StackTrace { get; }
 }
