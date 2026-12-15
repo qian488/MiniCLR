@@ -145,6 +145,32 @@ public sealed class BoundTryStatement : BoundStatement
     public BoundBlockStatement? FinallyBlock { get; init; }
 }
 
+/// <summary>switch 语句（分支标签为编译期常量；不允许贯穿到下一个分支）。</summary>
+public sealed class BoundSwitchStatement : BoundStatement
+{
+    /// <summary>被选择的值。</summary>
+    public required BoundExpression Value { get; init; }
+
+    /// <summary>分支列表。</summary>
+    public required IReadOnlyList<BoundSwitchSection> Sections { get; init; }
+}
+
+/// <summary>switch 分支。</summary>
+public sealed class BoundSwitchSection
+{
+    /// <summary>case 标签常量（已转换为与选择值相同的类型）。</summary>
+    public IReadOnlyList<BoundExpression> Labels { get; init; } = Array.Empty<BoundExpression>();
+
+    /// <summary>是否为 default 分支。</summary>
+    public bool IsDefault { get; init; }
+
+    /// <summary>分支体。</summary>
+    public BoundBlockStatement Body { get; init; } = new() { Statements = Array.Empty<BoundStatement>() };
+
+    /// <summary>源码位置。</summary>
+    public SourceSpan Span { get; init; } = SourceSpan.None;
+}
+
 /// <summary>输出语句（print / println）。<see cref="Value"/> 为 <c>null</c> 时只输出换行。</summary>
 public sealed class BoundPrintExpression : BoundExpression
 {
@@ -196,6 +222,16 @@ public sealed class BoundLocalReadExpression : BoundExpression
 
     /// <inheritdoc />
     public override bool IsPure => true;
+}
+
+/// <summary><c>params</c> 实参打包：创建元素类型为 <see cref="ElementType"/> 的数组并依次写入元素。</summary>
+public sealed class BoundParamsArrayExpression : BoundExpression
+{
+    /// <summary>数组元素类型。</summary>
+    public required TypeSymbol ElementType { get; init; }
+
+    /// <summary>数组元素表达式（已转换为元素类型）。</summary>
+    public IReadOnlyList<BoundExpression> Elements { get; init; } = Array.Empty<BoundExpression>();
 }
 
 /// <summary>对可赋值位置的写入（变量、字段、数组元素、属性）。</summary>

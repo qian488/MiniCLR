@@ -154,29 +154,69 @@ public sealed partial class VirtualMachine
             // ---------------------------------------------------------------- 字段 ----------------------------------------------------------------
             case OpCode.LdFld:
                 {
+                    // 操作数低 16 位为字段槽位，16~23 位为宽度（float 字段占 2 槽）。
+                    var fieldSlot = instruction.Operand & 0xFFFF;
+                    var fieldWidth = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
                     var receiver = PopRef();
                     CheckNonNull(receiver);
-                    PushSlot(_memory.Heap.GetSlot(receiver, HeapLayout.HeaderSlots + instruction.Operand));
+                    for (var i = 0; i < fieldWidth; i++)
+                    {
+                        PushSlot(_memory.Heap.GetSlot(receiver, HeapLayout.HeaderSlots + fieldSlot + i));
+                    }
+
                     return;
                 }
 
             case OpCode.StFld:
                 {
-                    // 栈上：receiver 在值之下。
-                    var value = PopSlot();
+                    // 栈上：receiver 在值之下；值占「字段宽度」个槽。
+                    var fieldSlot = instruction.Operand & 0xFFFF;
+                    var fieldWidth = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
+                    var fieldValues = new int[fieldWidth];
+                    for (var i = fieldWidth - 1; i >= 0; i--)
+                    {
+                        fieldValues[i] = PopSlot();
+                    }
+
                     var receiver = PopRef();
                     CheckNonNull(receiver);
-                    _memory.Heap.SetSlot(receiver, HeapLayout.HeaderSlots + instruction.Operand, value);
+                    for (var i = 0; i < fieldWidth; i++)
+                    {
+                        _memory.Heap.SetSlot(receiver, HeapLayout.HeaderSlots + fieldSlot + i, fieldValues[i]);
+                    }
+
                     return;
                 }
 
             case OpCode.LdSfld:
-                PushSlot(_statics.Get(instruction.Operand));
-                return;
+                {
+                    var fieldSlot = instruction.Operand & 0xFFFF;
+                    var fieldWidth = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
+                    for (var i = 0; i < fieldWidth; i++)
+                    {
+                        PushSlot(_statics.Get(fieldSlot + i));
+                    }
+
+                    return;
+                }
 
             case OpCode.StSfld:
-                _statics.Set(instruction.Operand, PopSlot());
-                return;
+                {
+                    var fieldSlot = instruction.Operand & 0xFFFF;
+                    var fieldWidth = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
+                    var fieldValues = new int[fieldWidth];
+                    for (var i = fieldWidth - 1; i >= 0; i--)
+                    {
+                        fieldValues[i] = PopSlot();
+                    }
+
+                    for (var i = 0; i < fieldWidth; i++)
+                    {
+                        _statics.Set(fieldSlot + i, fieldValues[i]);
+                    }
+
+                    return;
+                }
 
             // ---------------------------------------------------------------- 栈 ----------------------------------------------------------------
             case OpCode.Dup:
@@ -219,9 +259,12 @@ public sealed partial class VirtualMachine
                         throw new VmRuntimeException(RuntimeExceptionKind.IndexOutOfRange, "数组长度不能为负数：" + length + "。");
                     }
 
-                    // 操作数是元素槽数（float 为 2，其余为 1）。
-                    var slots = Math.Max(1, instruction.Operand);
-                    PushRef(_memory.Heap.Allocate(-1, HeapLayout.FlagArray, checked(length * slots), aux: length));
+                    // 操作数是数组类型索引：元素槽数取自类型信息，并把数组类型写入对象头。
+                    var typeIndex = instruction.Operand;
+                    var arrayType = typeIndex >= 0 && typeIndex < _image.Types.Count ? _image.Types[typeIndex] : null;
+                    var slots = arrayType is not null && arrayType.IsArray ? Math.Max(1, arrayType.ElementSlotCount) : 1;
+                    var reference = _memory.Heap.Allocate(arrayType is not null && arrayType.IsArray ? typeIndex : -1, HeapLayout.FlagArray, checked(length * slots), aux: length);
+                    PushRef(reference);
                     MaybeCollect();
                     return;
                 }
@@ -756,8 +799,8 @@ public sealed partial class VirtualMachine
     }
 
     /// <summary>
-    /// 数组元素的槽数：由 NewArr 时记录的元素宽度决定。
-    /// 由于数组对象头不再保存元素类型索引，这里通过数据槽总数 / 长度反推。
+    /// 数组元素的槽数：优先由数组对象头记录的类型索引取得；
+    /// 对象头类型索引缺失时（例如测试中直接分配的原始数组）通过数据槽总数 / 长度反推。
     /// </summary>
     private static int ArrayElementSlotCount(ObjectRef array, ManagedHeap heap)
     {
@@ -1066,6 +1109,14 @@ public sealed partial class VirtualMachine
                 resultSlots = 1;
                 break;
 
+            case MiniCLR.Core.Semantics.IntrinsicKind.StringEquals:
+                result = string.Equals(
+                    arg0Ref.IsNull ? null : _memory.GetString(arg0Ref),
+                    arg1Ref.IsNull ? null : _memory.GetString(arg1Ref),
+                    StringComparison.Ordinal);
+                resultSlots = 1;
+                break;
+
             case MiniCLR.Core.Semantics.IntrinsicKind.StringIsNullOrEmpty:
                 result = string.IsNullOrEmpty(arg0Ref.IsNull ? null : _memory.GetString(arg0Ref));
                 resultSlots = 1;
@@ -1132,7 +1183,7 @@ public sealed partial class VirtualMachine
                     var parts = text!.Split((char)(ushort)arg0Int);
                     var arrayType = TypeAt(_image.StringTypeIndex >= 0 ? _image.StringTypeIndex : _image.ObjectTypeIndex);
                     _ = arrayType;
-                    var arrayRef = _memory.NewArray(TypeIndexOfString(), parts.Length, 1);
+                    var arrayRef = _memory.NewArray(TypeIndexOfStringArray(), parts.Length, 1);
                     for (var i = 0; i < parts.Length; i++)
                     {
                         var element = _memory.NewString(parts[i]);
@@ -1197,16 +1248,22 @@ public sealed partial class VirtualMachine
         var typeIndex = _memory.Heap.GetTypeIndex(reference);
         return typeIndex >= 0 && typeIndex < _image.Types.Count ? _image.Types[typeIndex].Name : "object";
     }
-    /// <summary>string 元素数组的类型索引（用于 string.Split）。</summary>
-    private int TypeIndexOfString()
+    /// <summary>string 元素数组（string[]）的类型索引；类型表中没有登记时退回 string 类型索引。</summary>
+    private int TypeIndexOfStringArray()
     {
-        if (_image.StringTypeIndex < 0)
+        if (_image.StringTypeIndex >= 0)
         {
-            return _image.ObjectTypeIndex;
+            for (var i = 0; i < _image.Types.Count; i++)
+            {
+                var type = _image.Types[i];
+                if (type.IsArray && type.ElementTypeIndex == _image.StringTypeIndex)
+                {
+                    return i;
+                }
+            }
         }
 
-        // 查找以 string 为元素类型的数组；不存在时以 string 类型代替（数组布局由元素槽数决定）。
-        return _image.StringTypeIndex;
+        return _image.StringTypeIndex >= 0 ? _image.StringTypeIndex : _image.ObjectTypeIndex;
     }
     /// <summary>按已确定的栈布局进入方法帧。</summary>
     /// <summary>按调用方约定进入方法帧（接收者在实参之下）。</summary>

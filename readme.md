@@ -83,8 +83,10 @@ print(player.hp);      // 80
 
 除此之外还支持：
 
-- **类型**：`int` `float` `bool` `char` `string` `T[]` 类与接口
-- **控制流**：`if/else`、`while`、`for`、`foreach`、`break`、`continue`
+- **类型**：`int` `float` `bool` `char` `string` `T[]` 类与接口，以及类级泛型容器（`Box<T>`）
+- **控制流**：`if/else`、`while`、`for`、`foreach`、`switch/case/default`、`break`、`continue`
+- **参数**：普通参数、`params` 可变参数（最后一个数组参数）
+- **泛型**：类级类型参数编译期单态化，支持 `Box<int>`、嵌套 `Box<Box<int>>`、`T[]` 字段与自引用
 - **面向对象**：字段、方法、构造函数（含 `: base(...)`）、静态成员、
   属性（含自动属性）、继承、`virtual/override` 虚分派、`interface`
 - **异常**：`try/catch/finally`、`throw new exception("...")`、
@@ -105,10 +107,11 @@ MiniCLR.sln
 │   ├── MiniCLR.Vm/        虚拟机：指令分发、求值栈、调用栈、内建方法
 │   ├── MiniCLR.Debugger/  调试器：断点、单步、变量与调用栈检查
 │   └── MiniCLR.Cli/       命令行工具 miniclr
-├── tests/MiniCLR.Tests/   116 个 NUnit 测试
+├── tests/MiniCLR.Tests/   135 个 NUnit 测试
 ├── tools/MiniCLR.TestRunner/  进程内 NUnit 运行器（见「测试」一节）
+├── tools/MiniCLR.Benchmarks/  性能基准工具（见 docs/benchmarks.md）
 ├── samples/*.mc           示例程序
-├── docs/                  架构、语言参考、字节码参考、开发路线
+├── docs/                  架构、语言参考、字节码参考、开发路线、性能基准
 └── run-tests.ps1          一键构建 + 全量测试
 ```
 
@@ -155,11 +158,20 @@ pwsh ./run-tests.ps1 -NoBuild              # 跳过构建
 ```
 
 ```
-Passed: 116, Failed: 0, Skipped: 0, Total: 116
+Passed: 135, Failed: 0, Skipped: 0, Total: 135
 ```
 
 覆盖范围：词法、语法与错误恢复、语义检查与诊断码、字节码不变量、端到端执行、
-GC 存活与回收、调试器断点单步、已修复缺陷回归、示例程序输出。
+GC 存活与回收（含数组精确引用扫描）、调试器断点单步、已修复缺陷回归、示例程序输出、
+`switch` / `params` / 泛型容器等语言特性。
+
+性能基准：
+
+```powershell
+dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --quick
+```
+
+基线数据与测量口径见 [docs/benchmarks.md](docs/benchmarks.md)。
 
 > **为什么不用 `dotnet test`？**
 > 本项目的开发环境禁止 `Process.EnableRaisingEvents`（`Win32Exception(5)`），
@@ -177,6 +189,7 @@ GC 存活与回收、调试器断点单步、已修复缺陷回归、示例程�
 - [docs/bytecode.md](docs/bytecode.md) —— 指令集、栈布局、调用约定、反汇编示例
 - [docs/roadmap.md](docs/roadmap.md) —— 9 个开发阶段的目标、实现位置与验证方式
 - [docs/known-issues.md](docs/known-issues.md) —— 已知缺陷、复现条件与后续工作
+- [docs/benchmarks.md](docs/benchmarks.md) —— 性能基准工具、场景与基线数据
 
 ---
 
@@ -221,7 +234,8 @@ GC 存活与回收、调试器断点单步、已修复缺陷回归、示例程�
 - 纯解释执行，无 JIT / 寄存器分配
 - GC 不压缩堆（只收缩堆顶），存在碎片
 - 静态初始化在程序启动时全部执行（非惰性）
-- 不支持：三元运算符、顶层函数、方法重载、泛型、委托、`struct`、命名空间
+- 不支持：三元运算符、顶层函数、方法重载、泛型方法 / 泛型接口 / 泛型约束、委托、`struct`、命名空间
+  （类级简单泛型已支持，采用编译期单态化）
 
 这些限制都在编译期或文档中显式说明，不会静默产生错误结果。
 

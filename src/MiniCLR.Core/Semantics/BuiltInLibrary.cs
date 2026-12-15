@@ -140,6 +140,7 @@ public static class BuiltInLibrary
         compilation.RuntimeStringFormat = Declare("$string_format", TypeSymbol.String, IntrinsicKind.StringFormat, ("args", TypeSymbol.MakeArray(TypeSymbol.String)));
         compilation.RuntimeCharToString = Declare("$char_to_string", TypeSymbol.String, IntrinsicKind.CharToString, ("value", TypeSymbol.Char));
         compilation.RuntimeArrayClear = Declare("$array_clear", TypeSymbol.Void, IntrinsicKind.ArrayClear, ("array", TypeSymbol.Object));
+        compilation.RuntimeStringEquals = Declare("$string_equals", TypeSymbol.Bool, IntrinsicKind.StringEquals, ("left", TypeSymbol.String), ("right", TypeSymbol.String));
 
         compilation.RuntimeDivZero = Declare("$div_zero", TypeSymbol.Void, IntrinsicKind.DivZero);
         compilation.RuntimeStackOverflow = Declare("$stack_overflow", TypeSymbol.Void, IntrinsicKind.StackOverflow);
@@ -203,6 +204,9 @@ public enum IntrinsicKind
 
     /// <summary>string.Split(char)。</summary>
     StringSplit,
+
+    /// <summary>$string_equals：按内容比较两个字符串。</summary>
+    StringEquals,
 
     // ---- 编译器生成的辅助方法 ----
     /// <summary>$print_int。</summary>

@@ -1,7 +1,7 @@
 # MiniCLR 语言参考
 
 MiniCLR 是 C# 的**小子集**：保留类、方法、字段、属性、继承、接口、数组、异常等核心概念，
-去掉了泛型、委托、LINQ、`struct`、异步、命名空间等复杂特性。
+并支持类级简单泛型（编译期单态化）；去掉了泛型方法 / 泛型接口、委托、LINQ、`struct`、异步、命名空间等复杂特性。
 
 ## 1. 程序结构
 
@@ -32,7 +32,7 @@ class Player
 | 字符 | `'A'`、`'\n'` |
 | 布尔 | `true`、`false` |
 | 空引用 | `null` |
-| 关键字 | `class interface extends implements public private protected static const void bool int float string char new this base if else while for foreach in return break continue virtual override is as throw try catch finally` |
+| 关键字 | `class interface extends implements public private protected static const void bool int float string char new this base if else while for foreach in return break continue switch case default virtual override is as throw try catch finally params` |
 
 ## 3. 类型
 
@@ -45,6 +45,7 @@ class Player
 | `string` | 不可变字符串（引用类型） | 1 |
 | `T[]` | 数组 | 1 |
 | 类 / 接口 | 引用类型 | 1 |
+| `Box<T>` | 泛型类（编译期按类型实参单态化为独立类型） | 1 |
 
 `float` 占两个槽位是运行时的真实布局细节：求值栈是 4 字节槽数组，双精度需要两槽。
 
@@ -86,6 +87,14 @@ while (cond) { ... }
 for (int i = 0; i < N; i++) { ... }
 foreach (int v in array) { ... }
 
+switch (value)
+{
+    case 1: ...; break;
+    case 2:
+    case 3: ...; break;     // 多个标签共享同一分支
+    default: ...; break;
+}
+
 break;
 continue;
 
@@ -98,6 +107,15 @@ try { ... }
 catch (exception e) { ... }
 finally { ... }
 ```
+
+`switch` 规则：
+
+- 选择值类型可以是 `int`、`char`、`bool`、`string`；`char` 会提升为对应的整数码点。
+- `case` 标签必须是编译期常量；重复标签报 `MC2017`（控制流诊断）。
+- 每个分支必须以 `break` / `continue` / `return` / `throw` 等方式结束，**不允许贯穿到下一个分支**
+  （空分支或仅含共享标签的分支除外）。
+- `string` 比较按内容进行（调用 `$string_equals`），不是引用比较。
+- 没有 `default` 且无匹配标签时，直接跳到 `switch` 之后继续执行。
 
 变量作用域是**块作用域**：内层块可以遮蔽外层同名变量，同一块内不允许重复声明。
 
@@ -141,6 +159,10 @@ class Player
 - 基类构造函数需要参数时，派生类构造函数首语句必须调用 `base(...)`
   （也可写作 `Derived(...) : base(...) { ... }`）。
 - 成员不写可见性修饰符时**默认 public**；写 `private` 则仅本类可访问，`protected` 允许派生类访问。
+- 最后一个参数可加 `params` 修饰符，且类型必须是数组（例如 `void Log(string prefix, params int[] values)`）：
+  - 调用 `Log("x")` 或 `Log("x", 1, 2, 3)` 时，编译器会把实参打包成新数组；
+  - 也可以直接传入已有的同类型数组（普通形式，不复制）；
+  - `params` 只能出现在最后一个参数，且必须为数组类型，否则报诊断。
 
 ## 7. 继承与虚方法
 
@@ -255,12 +277,39 @@ finally
 `DivideByZeroException`、`StackOverflowException`、`InvalidCastException`、`AssertionException`。
 用户可以用 `throw new exception("消息")` 抛出异常，`catch (exception e)` 中通过 `e.Message` 读取消息。
 
-## 13. 不支持的特性
+## 13. 泛型（类级单态化）
+
+```csharp
+class Box<T>
+{
+    T value;
+    Box(T initial) { value = initial; }
+    T Get() { return value; }
+    void Set(T next) { value = next; }
+}
+
+Box<int> ints = new Box<int>(42);
+Box<string> texts = new Box<string>("hi");
+Box<Box<int>> nested = new Box<Box<int>>(new Box<int>(5));
+```
+
+规则与现状：
+
+- 支持**类级类型参数**（`class Box<T>`、`class Pair<A, B>`）与作为字段 / 参数 / 返回值 / 局部变量 / 数组元素
+  出现的类型实参（如 `T[]`、`Box<Box<int>>`、`Node<T> next`）。
+- 实现方式是**编译期单态化**：每个不同的类型实参组合生成一个独立的具体类型
+  （名字形如 `Box<int>`），走完整的声明、字段布局、方法绑定与字节码生成流程，
+  运行时不需要泛型元数据。
+- 模板本身不产生可执行类型；缺少类型实参报 `MC2003`，实参个数与模板不匹配报 `MC2005`。
+- **不支持**：泛型方法（`T Foo<T>(...)`）、泛型接口 / 委托、泛型约束（`where`）、协变逆变。
+  代码中若出现这些写法不会被静默接受。
+
+## 14. 不支持的特性
 
 以下特性**明确报错**（不会静默忽略）：
 
 - 三元运算符 `?:`
 - 顶层函数（全局函数）
-- `struct` / 枚举 / 泛型 / 委托 / lambda / LINQ / 命名空间 / `using`
+- `struct` / 枚举 / 泛型方法 / 泛型接口 / 泛型约束 / 委托 / lambda / LINQ / 命名空间 / `using`
 - 方法重载（同名方法 `MC2004`）
 - 字符串插值 `$"..."`、逐字字符串 `@"..."`

@@ -14,7 +14,7 @@ internal static class SemanticPhase
     internal static Compilation? Run(ProgramNode program, DiagnosticBag diagnostics)
     {
         var builder = Compilation.CreateBuilder(diagnostics);
-        var compilation = builder.Build(program.Types);
+        var compilation = builder.Build(program.Types, program.TopLevelStatements);
         if (diagnostics.HasErrors)
         {
             return compilation;

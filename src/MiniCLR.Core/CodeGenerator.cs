@@ -175,7 +175,9 @@ internal sealed partial class CodeGenerator
         private readonly SemanticAnalyzer.BoundMethod _bound;
         private readonly List<Instruction> _instructions = new();
         private readonly Stack<LoopState> _loops = new();
+        private readonly Stack<LoopState> _breakScopes = new();
         private readonly List<ExceptionClause> _clauses = new();
+        private readonly int _argumentSlots;
         private int _stackDepth;
         private int _maxStack;
         private int _line;
@@ -186,7 +188,9 @@ internal sealed partial class CodeGenerator
             _owner = owner;
             _method = method;
             _bound = bound;
-            _tempSlotStart = bound.LocalSlotCount;
+            // 槽位编号把 this 与参数排在最前面（this=0），临时槽位必须从「参数槽数 + 局部槽数」之后开始。
+            _argumentSlots = (method.IsStatic ? 0 : 1) + method.Parameters.Sum(p => p.Type.SlotCount);
+            _tempSlotStart = _argumentSlots + bound.LocalSlotCount;
         }
 
         private int CurrentOffset => _instructions.Count;
@@ -230,7 +234,7 @@ internal sealed partial class CodeGenerator
                 Parameters = _method.Parameters,
                 IsStatic = _method.IsStatic,
                 Instructions = _instructions,
-                LocalSlotCount = _tempSlotStart,
+                LocalSlotCount = _tempSlotStart - _argumentSlots,
                 MaxStack = _maxStack + 2,
                 ExceptionClauses = _clauses,
                 SlotNames = _bound.SlotNames,
@@ -332,14 +336,18 @@ internal sealed partial class CodeGenerator
                     EmitForeach(foreachStatement);
                     return;
 
+                case BoundSwitchStatement switchStatement:
+                    EmitSwitch(switchStatement);
+                    return;
+
                 case BoundReturnStatement returnStatement:
                     EmitReturn(returnStatement);
                     return;
 
                 case BoundBreakStatement:
-                    if (_loops.Count > 0)
+                    if (_breakScopes.Count > 0)
                     {
-                        _loops.Peek().BreakPatches.Add(EmitBranch(OpCode.Br));
+                        _breakScopes.Peek().BreakPatches.Add(EmitBranch(OpCode.Br));
                     }
 
                     return;
@@ -437,8 +445,10 @@ internal sealed partial class CodeGenerator
 
             var loop = new LoopState { ContinueTarget = conditionTarget };
             _loops.Push(loop);
+            _breakScopes.Push(loop);
             EmitStatement(statement.Body);
             _loops.Pop();
+            _breakScopes.Pop();
 
             Patch(EmitBranch(OpCode.Br), conditionTarget);
 
@@ -467,8 +477,10 @@ internal sealed partial class CodeGenerator
 
             var loop = new LoopState();
             _loops.Push(loop);
+            _breakScopes.Push(loop);
             EmitStatement(statement.Body);
             _loops.Pop();
+            _breakScopes.Pop();
 
             var continueTarget = CurrentOffset;
             if (statement.Increment is not null)
@@ -533,8 +545,10 @@ internal sealed partial class CodeGenerator
 
             var loop = new LoopState();
             _loops.Push(loop);
+            _breakScopes.Push(loop);
             EmitStatement(statement.Body);
             _loops.Pop();
+            _breakScopes.Pop();
 
             var continueTarget = CurrentOffset;
             Emit(OpCode.LdLoc, statement.IndexVariable.Slot);
@@ -559,6 +573,88 @@ internal sealed partial class CodeGenerator
             foreach (var index in loop.ContinuePatches)
             {
                 Patch(index, continueTarget);
+            }
+        }
+
+        /// <summary>
+        /// switch 展开：求值一次选择值存入临时局部变量，依次与各 case 常量比较并跳转；
+        /// 都不匹配时跳到 default（没有 default 则跳到结束）。break 跳出整个 switch。
+        /// </summary>
+        private void EmitSwitch(BoundSwitchStatement statement)
+        {
+            var valueSlots = Math.Max(1, statement.Value.Type.SlotCount);
+            var valueSlot = AllocateTemp(valueSlots);
+
+            EmitExpression(statement.Value);
+            Emit(OpCode.StLoc, PackSlotWidth(valueSlot, valueSlots));
+            Pop(valueSlots);
+
+            var breakState = new LoopState();
+            _breakScopes.Push(breakState);
+
+            var isString = statement.Value.Type.IsString;
+            var branchPatches = new List<(BoundSwitchSection Section, int Branch)>();
+            var defaultBranch = -1;
+
+            foreach (var section in statement.Sections)
+            {
+                if (section.IsDefault)
+                {
+                    continue;
+                }
+
+                foreach (var label in section.Labels)
+                {
+                    Emit(OpCode.LdLoc, PackSlotWidth(valueSlot, valueSlots));
+                    Push(valueSlots);
+                    EmitExpression(label);
+                    if (isString)
+                    {
+                        Emit(OpCode.Call, _owner.MethodIndex(_owner.Compilation.RuntimeStringEquals));
+                        Pop(2);
+                        Push(1);
+                    }
+                    else
+                    {
+                        Emit(OpCode.CeqI4);
+                        Pop(2);
+                        Push(1);
+                    }
+
+                    branchPatches.Add((section, EmitBranch(OpCode.BrTrue)));
+                    Pop(1);
+                }
+            }
+
+            // 所有 case 都不匹配：跳到 default 分支（没有 default 则跳到结束）。
+            defaultBranch = EmitBranch(OpCode.Br);
+
+            var sectionOffsets = new Dictionary<BoundSwitchSection, int>();
+            foreach (var section in statement.Sections)
+            {
+                sectionOffsets[section] = CurrentOffset;
+                foreach (var (target, branch) in branchPatches)
+                {
+                    if (ReferenceEquals(target, section))
+                    {
+                        Patch(branch, CurrentOffset);
+                    }
+                }
+
+                EmitBlock(section.Body);
+            }
+
+            var exitOffset = CurrentOffset;
+            if (defaultBranch >= 0)
+            {
+                var defaultSection = statement.Sections.FirstOrDefault(s => s.IsDefault);
+                Patch(defaultBranch, defaultSection is not null && sectionOffsets.TryGetValue(defaultSection, out var offset) ? offset : exitOffset);
+            }
+
+            _breakScopes.Pop();
+            foreach (var patch in breakState.BreakPatches)
+            {
+                Patch(patch, exitOffset);
             }
         }
 
@@ -668,13 +764,13 @@ internal sealed partial class CodeGenerator
 
                 case BoundFieldReadExpression fieldRead:
                     EmitExpression(fieldRead.Receiver);
-                    Emit(OpCode.LdFld, fieldRead.Field.Slot);
+                    Emit(OpCode.LdFld, PackSlotWidth(fieldRead.Field.Slot, fieldRead.Field.Type.SlotCount));
                     Pop(1);
                     Push(fieldRead.Field.Type.SlotCount);
                     return;
 
                 case BoundStaticFieldReadExpression staticRead:
-                    Emit(OpCode.LdSfld, staticRead.Field.StaticSlot);
+                    Emit(OpCode.LdSfld, PackSlotWidth(staticRead.Field.StaticSlot, staticRead.Field.Type.SlotCount));
                     Push(staticRead.Field.Type.SlotCount);
                     return;
 
@@ -718,8 +814,8 @@ internal sealed partial class CodeGenerator
 
                 case BoundNewArrayExpression newArray:
                     EmitExpression(newArray.Length);
-                    // 操作数 = 元素槽数（float 为 2），运行时据此分配数据槽。
-                    Emit(OpCode.NewArr, newArray.Type.ElementType?.SlotCount ?? 1);
+                    // 操作数 = 数组类型索引，运行时据此取得元素槽数并写入对象头（GC 依赖它精确扫描元素）。
+                    Emit(OpCode.NewArr, _owner.TypeIndex(newArray.Type));
                     Pop(1);
                     Push(1);
                     return;
@@ -733,6 +829,10 @@ internal sealed partial class CodeGenerator
                     Emit(OpCode.IsInst, _owner.TypeIndex(isExpression.TargetType));
                     Pop(1);
                     Push(1);
+                    return;
+
+                case BoundParamsArrayExpression paramsArray:
+                    EmitParamsArray(paramsArray);
                     return;
 
                 case BoundPrintExpression print:
@@ -874,9 +974,9 @@ internal sealed partial class CodeGenerator
                     Emit(OpCode.Dup, 1);
                     Push(1);
                     EmitExpression(assignment.Value);
-                    Emit(OpCode.StFld, field.Field.Slot);
+                    Emit(OpCode.StFld, PackSlotWidth(field.Field.Slot, field.Field.Type.SlotCount));
                     Pop(1 + valueSlots);
-                    Emit(OpCode.LdFld, field.Field.Slot);
+                    Emit(OpCode.LdFld, PackSlotWidth(field.Field.Slot, field.Field.Type.SlotCount));
                     Pop(1);
                     Push(field.Field.Type.SlotCount);
                     return;
@@ -885,7 +985,7 @@ internal sealed partial class CodeGenerator
                     EmitExpression(assignment.Value);
                     Emit(OpCode.Dup, valueSlots);
                     Push(valueSlots);
-                    Emit(OpCode.StSfld, staticField.Field.StaticSlot);
+                    Emit(OpCode.StSfld, PackSlotWidth(staticField.Field.StaticSlot, staticField.Field.Type.SlotCount));
                     Pop(valueSlots);
                     return;
 
@@ -939,23 +1039,33 @@ internal sealed partial class CodeGenerator
                     return;
 
                 case BoundFieldReadExpression field:
-                    EmitExpression(field.Receiver);
-                    Emit(OpCode.Dup, 1);
-                    Push(1);
-                    Emit(OpCode.LdFld, field.Field.Slot);
-                    Pop(1);
-                    Push(field.Field.Type.SlotCount);
-                    EmitExpression(compound.Value);
-                    Emit(op);
-                    Pop(field.Field.Type.SlotCount + valueSlots);
-                    Push(resultSlots);
-                    Emit(OpCode.StFld, field.Field.Slot);
-                    Pop(1 + resultSlots);
-                    Push(resultSlots);
-                    return;
+                    {
+                        // 复合赋值需要保留接收者以便 StFld 后还能把结果留在栈上：
+                        // 先用临时槽保存结果，再写入字段，最后从临时槽读回结果。
+                        var fieldResultSlot = AllocateTemp(Math.Max(1, resultSlots));
+                        EmitExpression(field.Receiver);
+                        Emit(OpCode.Dup, 1);
+                        Push(1);
+                        Emit(OpCode.LdFld, PackSlotWidth(field.Field.Slot, field.Field.Type.SlotCount));
+                        Pop(1);
+                        Push(field.Field.Type.SlotCount);
+                        EmitExpression(compound.Value);
+                        Emit(op);
+                        Pop(field.Field.Type.SlotCount + valueSlots);
+                        Push(resultSlots);
+                        Emit(OpCode.Dup, resultSlots);
+                        Push(resultSlots);
+                        Emit(OpCode.StLoc, PackSlotWidth(fieldResultSlot, resultSlots));
+                        Pop(resultSlots);
+                        Emit(OpCode.StFld, PackSlotWidth(field.Field.Slot, field.Field.Type.SlotCount));
+                        Pop(1 + resultSlots);
+                        Emit(OpCode.LdLoc, PackSlotWidth(fieldResultSlot, resultSlots));
+                        Push(resultSlots);
+                        return;
+                    }
 
                 case BoundStaticFieldReadExpression staticField:
-                    Emit(OpCode.LdSfld, staticField.Field.StaticSlot);
+                    Emit(OpCode.LdSfld, PackSlotWidth(staticField.Field.StaticSlot, staticField.Field.Type.SlotCount));
                     Push(staticField.Field.Type.SlotCount);
                     EmitExpression(compound.Value);
                     Emit(op);
@@ -963,7 +1073,7 @@ internal sealed partial class CodeGenerator
                     Push(resultSlots);
                     Emit(OpCode.Dup, resultSlots);
                     Push(resultSlots);
-                    Emit(OpCode.StSfld, staticField.Field.StaticSlot);
+                    Emit(OpCode.StSfld, PackSlotWidth(staticField.Field.StaticSlot, staticField.Field.Type.SlotCount));
                     Pop(resultSlots);
                     return;
 
@@ -994,6 +1104,13 @@ internal sealed partial class CodeGenerator
 
         private void EmitCall(BoundCallExpression call)
         {
+            // 数组返回值（如 string.Split 的 string[]）需要在类型表中登记数组类型，
+            // 虚拟机执行内建方法时会按数组类型索引分配结果对象。
+            if (call.Method.ReturnType.IsArray)
+            {
+                _owner.TypeIndex(call.Method.ReturnType);
+            }
+
             var isInstance = call.Receiver is not null;
             var operandSlots = call.Arguments.Sum(a => a.Type.SlotCount) + (isInstance ? 1 : 0);
 
@@ -1062,7 +1179,7 @@ internal sealed partial class CodeGenerator
                 EmitExpression(initializer.Value);
                 if (initializer.Target is BoundFieldReadExpression field)
                 {
-                    Emit(OpCode.StFld, field.Field.Slot);
+                    Emit(OpCode.StFld, PackSlotWidth(field.Field.Slot, field.Field.Type.SlotCount));
                     Pop(1 + initializer.Value.Type.SlotCount);
                 }
                 else
@@ -1070,6 +1187,28 @@ internal sealed partial class CodeGenerator
                     _owner.Error(DiagnosticCodes.InvalidBytecode, "对象初始化器目标必须是字段。", initializer.Span);
                     Pop(initializer.Value.Type.SlotCount);
                 }
+            }
+        }
+
+        /// <summary>生成 params 实参数组：创建数组后逐个写入元素，最后栈顶保留数组引用。</summary>
+        private void EmitParamsArray(BoundParamsArrayExpression paramsArray)
+        {
+            var elementSlots = Math.Max(1, paramsArray.ElementType.SlotCount);
+            Emit(OpCode.LdcI4, paramsArray.Elements.Count);
+            Push(1);
+            Emit(OpCode.NewArr, _owner.TypeIndex(paramsArray.Type));
+            Pop(1);
+            Push(1);
+
+            for (var i = 0; i < paramsArray.Elements.Count; i++)
+            {
+                Emit(OpCode.Dup, 1);
+                Push(1);
+                Emit(OpCode.LdcI4, i);
+                Push(1);
+                EmitExpression(paramsArray.Elements[i]);
+                Emit(OpCode.StElem, elementSlots);
+                Pop(2 + elementSlots);
             }
         }
 

@@ -211,6 +211,54 @@ public class GarbageCollectorTests
         Assert.That(result.CollectionCount, Is.GreaterThanOrEqualTo(5), "用例应覆盖多轮回收");
     }
 
+    /// <summary>数组类型记录元素类型索引与引用标记，供 GC 精确扫描引用元素。</summary>
+    [Test]
+    public void ArrayTypesRecordElementTypeAndReferenceFlag()
+    {
+        var program = TestHost.Compile("""
+            class Box { public int v; Box(int x) { v = x; } }
+            Box[] boxes = new Box[1];
+            string[] names = new string[1];
+            int[] numbers = new int[1];
+            print(boxes.Length + names.Length + numbers.Length);
+            """);
+        var image = ImageBuilder.Build(program);
+        var boxIndex = image.Types.ToList().FindIndex(t => t.Name == "Box");
+        var boxesType = image.Types.First(t => t.Name == "Box[]");
+        var namesType = image.Types.First(t => t.Name == "string[]");
+        var numbersType = image.Types.First(t => t.Name == "int[]");
+
+        Assert.That(boxesType.IsArray, Is.True);
+        Assert.That(boxesType.ElementTypeIndex, Is.EqualTo(boxIndex), "数组类型应记录元素类型索引");
+        Assert.That(boxesType.ElementsAreReferences, Is.True);
+        Assert.That(namesType.ElementsAreReferences, Is.True);
+        Assert.That(numbersType.ElementsAreReferences, Is.False);
+    }
+
+    /// <summary>回归：只被数组元素引用的对象必须被 GC 视为存活（精确扫描引用元素）。</summary>
+    [Test]
+    public void ObjectsReferencedOnlyByArraysSurviveCollection()
+    {
+        var output = new StringWriter();
+        var result = RunWithGcThreshold("""
+            class Box { public int v; Box(int x) { v = x; } }
+            Box[] boxes = new Box[2];
+            boxes[0] = new Box(11);
+            boxes[1] = new Box(22);
+            string[] names = new string[1];
+            string prefix = "n";
+            names[0] = prefix + 7;
+            int i = 0;
+            while (i < 300) { Box[] garbage = new Box[2]; i++; }
+            print(boxes[0].v + boxes[1].v);
+            print(names[0]);
+            """, gcThreshold: 96, output);
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("33n7"));
+        Assert.That(result.CollectionCount, Is.GreaterThan(0), "用例应触发自动回收");
+    }
+
     private static bool IsLive(ManagedMemory memory, ObjectRef reference) =>
         memory.Heap.EnumerateObjects().Any(o => o.Reference.Index == reference.Index);
 

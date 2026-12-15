@@ -99,6 +99,10 @@ public sealed class MethodSymbol
     /// <summary>参数个数。</summary>
     public int ParameterCount => Parameters.Count;
 
+    /// <summary>params 参数（最后一个参数且带 params 修饰符）；没有时为 <c>null</c>。</summary>
+    public ParameterSymbol? ParamsParameter =>
+        Parameters.Count > 0 && Parameters[^1].IsParams ? Parameters[^1] : null;
+
     /// <inheritdoc />
     public override string ToString() => DeclaringType.Name + "." + Name;
 
@@ -117,11 +121,12 @@ public sealed class MethodSymbol
 /// <summary>参数元数据。</summary>
 public sealed class ParameterSymbol
 {
-    internal ParameterSymbol(string name, TypeSymbol type, SourceSpan span)
+    internal ParameterSymbol(string name, TypeSymbol type, SourceSpan span, bool isParams = false)
     {
         Name = name;
         Type = type;
         Span = span;
+        IsParams = isParams;
     }
 
     /// <summary>参数名。</summary>
@@ -129,6 +134,9 @@ public sealed class ParameterSymbol
 
     /// <summary>参数类型。</summary>
     public TypeSymbol Type { get; }
+
+    /// <summary>是否为 params 可变参数（必须是最后一个参数且类型为数组）。</summary>
+    public bool IsParams { get; }
 
     /// <summary>源码位置。</summary>
     public SourceSpan Span { get; }
@@ -370,6 +378,16 @@ public sealed class ClassInfo
     /// <summary>源码位置。</summary>
     public SourceSpan Span { get; internal set; }
 
+    /// <summary>
+    /// 泛型实例化类型的模板名（例如 <c>Box&lt;int&gt;</c> 的模板名为 <c>Box</c>）；
+    /// 非泛型类型为 <c>null</c>。用于识别模板中书写为模板名的构造函数。
+    /// </summary>
+    public string? GenericTemplateName { get; internal set; }
+
+    /// <summary>泛型实例化类型的类型参数绑定（类型参数名 → 实参类型）；非泛型类型为空。</summary>
+    public IReadOnlyDictionary<string, TypeSymbol> TypeBindings { get; internal set; } =
+        new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
+
     /// <summary>类型声明 AST（内建类型为 <c>null</c>）。</summary>
     public TypeDeclaration? Declaration { get; internal set; }
 
@@ -386,13 +404,50 @@ public sealed class ClassInfo
     public MethodSymbol? FindDeclaredMethod(string name) =>
         Methods.TryGetValue(name, out var method) ? method : null;
 
+    /// <summary>
+    /// 沿继承链查找方法并匹配参数个数：优先精确匹配；
+    /// 没有精确匹配时，返回参数个数兼容的 params 方法（实参个数不少于固定参数个数）。
+    /// </summary>
+    public MethodSymbol? FindMethodInHierarchy(string name, int argumentCount)
+    {
+        MethodSymbol? paramsCandidate = null;
+        for (var type = this; type != null; type = type.BaseType)
+        {
+            if (!type.Methods.TryGetValue(name, out var method))
+            {
+                continue;
+            }
+
+            if (method.ParameterCount == argumentCount)
+            {
+                return method;
+            }
+
+            if (paramsCandidate is null && method.ParamsParameter is not null)
+            {
+                var fixedCount = method.ParameterCount - 1;
+                if (argumentCount >= fixedCount)
+                {
+                    paramsCandidate = method;
+                }
+            }
+        }
+
+        _ = paramsCandidate;
+        return paramsCandidate;
+    }
+
     /// <summary>沿继承链查找方法；若提供参数个数，则只匹配该参数个数的重载。</summary>
     public MethodSymbol? FindMethodInHierarchy(string name, int? parameterCount = null)
     {
+        if (parameterCount is { } count)
+        {
+            return FindMethodInHierarchy(name, count);
+        }
+
         for (var type = this; type != null; type = type.BaseType)
         {
-            if (type.Methods.TryGetValue(name, out var method) &&
-                (parameterCount is null || method.ParameterCount == parameterCount))
+            if (type.Methods.TryGetValue(name, out var method))
             {
                 return method;
             }

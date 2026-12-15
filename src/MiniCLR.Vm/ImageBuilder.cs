@@ -64,6 +64,18 @@ public static class ImageBuilder
             program.Image.GetTypeInfoIndex(type.Type);
         }
 
+        // 2b. 预先登记所有数组的元素类型：数组类型要记录 ElementTypeIndex，
+        // 供 GC 精确扫描引用元素与类型转换判定使用；登记元素类型可能追加新的类型项（如多维数组），
+        // 因此循环以实时 Count 为准。
+        for (var i = 0; i < program.Image.TypeInfos.Count; i++)
+        {
+            var symbol = program.Image.TypeInfos[i];
+            if (symbol.IsArray && symbol.ElementType is not null)
+            {
+                program.Image.GetTypeInfoIndex(symbol.ElementType);
+            }
+        }
+
         var typeInfos = program.Image.TypeInfos;
         var types = new List<RuntimeType>(typeInfos.Count);
         for (var i = 0; i < typeInfos.Count; i++)
@@ -73,17 +85,21 @@ public static class ImageBuilder
 
             if (classInfo is null)
             {
-                // 数组类型：记录元素槽数，供 NewArr / LdElem / StElem 计算宽度。
-                var elementSlots = symbol.IsArray ? Math.Max(1, symbol.ElementType?.SlotCount ?? 1) : 0;
+                // 数组类型：记录元素类型、元素槽数与元素是否为引用，
+                // 供 NewArr / LdElem / StElem 计算宽度，并让 GC 精确扫描引用元素。
+                var elementType = symbol.IsArray ? symbol.ElementType : null;
+                var elementSlots = elementType is null ? 0 : Math.Max(1, elementType.SlotCount);
                 types.Add(new RuntimeType
                 {
                     Name = symbol.Name,
                     InstanceSlotCount = 0,
                     ReferenceSlots = Array.Empty<int>(),
                     VirtualTable = Array.Empty<int>(),
-                    BaseTypeIndex = classInfo is null ? -1 : program.Image.GetTypeInfoIndex(classInfo.BaseType?.Type),
+                    BaseTypeIndex = -1,
                     IsArray = symbol.IsArray,
+                    ElementTypeIndex = elementType is null ? -1 : program.Image.GetTypeInfoIndex(elementType),
                     ElementSlotCount = elementSlots,
+                    ElementsAreReferences = elementType is not null && elementType.IsReferenceLike,
                     StaticBase = 0,
                     StaticSlotCount = 0,
                 });

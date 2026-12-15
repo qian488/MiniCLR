@@ -27,7 +27,7 @@
 - 支持行注释、块注释（含未闭合诊断）、字符串转义、字符字面量、浮点与整数。
 - 每个 token 携带 `SourceSpan(Start, Length, Line, Column)`，行列从 1 开始。
 
-**验证**：`tests/MiniCLR.Tests/LexerTests.cs`（9 个用例）。
+**验证**：`tests/MiniCLR.Tests/LexerTests.cs`（8 个用例）。
 
 ---
 
@@ -59,7 +59,7 @@
 **关键设计**：槽位在语义阶段一次性分配完毕（this=0，参数紧随，局部变量在后），
 运行时只需 `SlotBase + slot` 即可寻址。
 
-**验证**：`tests/MiniCLR.Tests/SemanticTests.cs`（15 个用例）。
+**验证**：`tests/MiniCLR.Tests/SemanticTests.cs`（14 个用例）。
 
 ---
 
@@ -75,7 +75,7 @@
 - 字符串拼接折叠为 `StringFormat` 指令。
 - 空方法体补终止指令，避免 `Pc` 越界。
 
-**验证**：`tests/MiniCLR.Tests/BytecodeTests.cs`（12 个用例）检查终止指令、分支目标、
+**验证**：`tests/MiniCLR.Tests/BytecodeTests.cs`（10 个用例）检查终止指令、分支目标、
 槽位数、虚调用使用 `CallSlot` 等不变量。
 
 ---
@@ -91,7 +91,7 @@
 - 内建方法（`Intrinsic`）不进入新帧，由宿主直接执行。
 - 支持指令数上限、调用深度上限、执行轨迹输出。
 
-**验证**：`tests/MiniCLR.Tests/VirtualMachineTests.cs`（29 个用例）。
+**验证**：`tests/MiniCLR.Tests/VirtualMachineTests.cs`（27 个用例）。
 
 ---
 
@@ -159,13 +159,31 @@
 
 ---
 
+## 阶段 9 之后：语言与运行时扩展
+
+- **GC 数组精确扫描**：数组 `RuntimeType` 记录 `ElementTypeIndex` / `ElementsAreReferences`，
+  对象头记录数组类型索引，`NewArr` 操作数改为数组类型索引；引用数组逐元素扫描，值数组只扫描对象头。
+- **`switch` 语句**：`case` 常量折叠、重复标签与贯穿检查、`string` 按内容比较（`$string_equals`）。
+- **`params` 参数**：最后一个数组参数可接收变长实参，支持普通形式与逐个元素隐式转换。
+- **类级泛型单态化**：`class Box<T>` 按类型实参在编译期实例化为独立类型（`Box<int>`），
+  支持嵌套 / 自引用泛型、`T[]` 字段与数组元素，以及泛型实参缺失 / 个数错误的诊断。
+- **字段宽度修复**：`LdFld` / `StFld` / `LdSfld` / `StSfld` 的操作数打包「槽位 | 宽度」，
+  修复 `float` 字段（2 槽）与字段复合赋值的栈平衡问题。
+- **性能基准**：新增 `tools/MiniCLR.Benchmarks` 与 [benchmarks.md](benchmarks.md)，
+  记录 5 个场景的指令数、耗时、ns/指令、M 指令/秒与 GC 次数基线。
+
+**验证**：`tests/MiniCLR.Tests/LanguageFeatureTests.cs`（17 个用例）与
+`GarbageCollectorTests` 中的数组元素类型 / 引用扫描回归。
+
+---
+
 ## 测试与度量
 
 > 已知缺陷与修复记录见 [known-issues.md](known-issues.md)。测试全绿**不代表**没有缺陷；
 > 原 GC 缺陷正是因为缺少「多轮回收 + 长期存活对象」的组合用例而漏网，现已补上。
 
 ```
-Passed: 116, Failed: 0, Skipped: 0, Total: 116
+Passed: 135, Failed: 0, Skipped: 0, Total: 135
 ```
 
 测试分布：
@@ -177,11 +195,14 @@ Passed: 116, Failed: 0, Skipped: 0, Total: 116
 | `SemanticTests` | 14 | 类型检查、作用域、诊断码 |
 | `BytecodeTests` | 10 | 指令流不变量 |
 | `VirtualMachineTests` | 27 | 端到端语义（含错误行号与调用栈） |
-| `GarbageCollectorTests` | 10 | GC（含多轮回收回归） |
+| `GarbageCollectorTests` | 12 | GC（含多轮回收与数组精确扫描回归） |
 | `DebuggerTests` | 11 | 调试 |
 | `RegressionTests` | 18 | 已修复缺陷回归 |
 | `SampleTests` | 8 | 示例程序 |
-| **合计** | **116** | |
+| `LanguageFeatureTests` | 17 | `switch` / `params` / 泛型 |
+| **合计** | **135** | |
+
+性能基线见 [benchmarks.md](benchmarks.md)（由 `tools/MiniCLR.Benchmarks` 生成）。
 
 运行方式：
 

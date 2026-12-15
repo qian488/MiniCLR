@@ -37,7 +37,7 @@ public sealed class Parser
     /// <summary>右结合的二元运算符：幂运算与空值合并。</summary>
     private static readonly HashSet<TokenKind> RightAssociative = new() { TokenKind.StarStar, TokenKind.QuestionQuestion };
 
-    private readonly IReadOnlyList<Token> _tokens;
+    private readonly List<Token> _tokens;
     private readonly DiagnosticBag _diagnostics;
     private int _index;
 
@@ -49,7 +49,8 @@ public sealed class Parser
 
     private Parser(IReadOnlyList<Token> tokens, DiagnosticBag diagnostics)
     {
-        _tokens = tokens;
+        // 使用可变列表：解析嵌套泛型实参（如 Box<Box<int>>）时需要拆分 ">>" 记号。
+        _tokens = new List<Token>(tokens);
         _diagnostics = diagnostics;
     }
 
@@ -105,6 +106,32 @@ public sealed class Parser
 
     private void Report(string code, string message, SourceSpan span) =>
         _diagnostics.ReportError(code, message, span, CompilationStage.Parsing);
+
+    /// <summary>消费一个 "&gt;"：遇到 "&gt;&gt;" 时拆成两个 "&gt;"（用于嵌套泛型实参）。</summary>
+    private bool MatchGreater()
+    {
+        if (Check(TokenKind.Greater))
+        {
+            Advance();
+            return true;
+        }
+
+        if (Check(TokenKind.GreaterGreater))
+        {
+            var token = Current;
+            _tokens[_index] = token with { Kind = TokenKind.Greater, Text = ">" };
+            _tokens.Insert(_index + 1, token with
+            {
+                Kind = TokenKind.Greater,
+                Text = ">",
+                Span = new SourceSpan(token.Span.Start + 1, 1, token.Span.Line, token.Span.Column + 1),
+            });
+            Advance();
+            return true;
+        }
+
+        return false;
+    }
 
     /// <summary>语句级错误恢复：跳过 token 直到遇见分号、右花括号、语句关键字或文件结束。</summary>
     private void SynchronizeStatement()
@@ -329,6 +356,24 @@ public sealed class Parser
         var nameToken = Expect(TokenKind.Identifier, "类型名");
         _declaringTypeName = nameToken.Text;
         _declaringTypeIsClass = !isInterface;
+
+        // 泛型类型参数：class Box<T> / class Pair<K, V>
+        var typeParameters = new List<string>();
+        if (Match(TokenKind.Less))
+        {
+            do
+            {
+                typeParameters.Add(Expect(TokenKind.Identifier, "类型参数名").Text);
+            }
+            while (Match(TokenKind.Comma));
+
+            if (!MatchGreater())
+            {
+                Report(DiagnosticCodes.ExpectedToken, "应为 '>' 结束类型参数列表，但遇到 " + Current.Describe() + "。", Current.Span);
+                throw new ParseFailedException();
+            }
+        }
+
         TypeReference? baseClass = null;
         var interfaces = new List<TypeReference>();
 
@@ -391,6 +436,7 @@ public sealed class Parser
             Name = nameToken.Text,
             Visibility = visibility,
             IsInterface = isInterface,
+            TypeParameters = typeParameters,
             BaseClass = baseClass,
             Interfaces = interfaces,
             Members = members,
@@ -674,9 +720,10 @@ public sealed class Parser
             do
             {
                 var start = Current.Span;
+                var isParams = Match(TokenKind.KwParams);
                 var type = ParseTypeReference();
                 var nameToken = Expect(TokenKind.Identifier, "参数名");
-                parameters.Add(new ParameterDeclaration { Name = nameToken.Text, Type = type, Span = start.To(nameToken.Span) });
+                parameters.Add(new ParameterDeclaration { Name = nameToken.Text, Type = type, IsParams = isParams, Span = start.To(nameToken.Span) });
             }
             while (Match(TokenKind.Comma));
         }
@@ -708,7 +755,16 @@ public sealed class Parser
         else if (Check(TokenKind.Identifier))
         {
             var nameToken = Advance();
-            result = new TypeReference { Name = nameToken.Text, Span = start.To(nameToken.Span) };
+            if (Check(TokenKind.Less))
+            {
+                // 泛型实参：Box<int> / Pair<int, string> / Box<Box<int>>
+                var typeArguments = ParseTypeArguments();
+                result = new TypeReference { Name = nameToken.Text, TypeArguments = typeArguments, Span = start.To(Current.Span) };
+            }
+            else
+            {
+                result = new TypeReference { Name = nameToken.Text, Span = start.To(nameToken.Span) };
+            }
         }
         else
         {
@@ -724,6 +780,26 @@ public sealed class Parser
         }
 
         return result;
+    }
+
+    /// <summary>解析泛型实参列表 <c>&lt;T1, T2&gt;</c>（当前记号必须是 '&lt;'）。</summary>
+    private IReadOnlyList<TypeReference> ParseTypeArguments()
+    {
+        var args = new List<TypeReference>();
+        Advance(); // '<'
+        do
+        {
+            args.Add(ParseTypeReference());
+        }
+        while (Match(TokenKind.Comma));
+
+        if (!MatchGreater())
+        {
+            Report(DiagnosticCodes.ExpectedToken, "应为 '>' 结束泛型实参列表，但遇到 " + Current.Describe() + "。", Current.Span);
+            throw new ParseFailedException();
+        }
+
+        return args;
     }
 
     // =========================================================== 语句 ===========================================================
@@ -772,6 +848,8 @@ public sealed class Parser
                 return new EmptyStatement { Span = start };
             case TokenKind.KwIf:
                 return ParseIf();
+            case TokenKind.KwSwitch:
+                return ParseSwitch();
             case TokenKind.KwWhile:
                 return ParseWhile();
             case TokenKind.KwFor:
@@ -845,7 +923,69 @@ public sealed class Parser
             return Peek(3).Kind == TokenKind.Identifier;
         }
 
+        // 泛型类型声明：`Box<int> a = ...`
+        if (kind == TokenKind.Identifier && Peek().Kind == TokenKind.Less)
+        {
+            return LooksLikeGenericDeclaration();
+        }
+
         return Peek().Kind == TokenKind.Identifier;
+    }
+
+    /// <summary>前瞻判断当前位置是否为一个泛型类型的变量声明（如 <c>Box&lt;int&gt; a = ...;</c>）。</summary>
+    private bool LooksLikeGenericDeclaration()
+    {
+        var i = _index + 1;
+        if (i >= _tokens.Count || _tokens[i].Kind != TokenKind.Less)
+        {
+            return false;
+        }
+
+        var depth = 0;
+        while (i < _tokens.Count)
+        {
+            var kind = _tokens[i].Kind;
+            if (kind == TokenKind.Less)
+            {
+                depth++;
+            }
+            else if (kind == TokenKind.Greater)
+            {
+                depth--;
+            }
+            else if (kind == TokenKind.GreaterGreater)
+            {
+                depth -= 2;
+            }
+            else if (kind == TokenKind.EndOfFile)
+            {
+                return false;
+            }
+
+            i++;
+            if (depth <= 0)
+            {
+                break;
+            }
+        }
+
+        if (depth != 0 || i >= _tokens.Count)
+        {
+            return false;
+        }
+
+        if (_tokens[i].Kind == TokenKind.LeftBracket && i + 1 < _tokens.Count && _tokens[i + 1].Kind == TokenKind.RightBracket)
+        {
+            i += 2;
+        }
+
+        if (i >= _tokens.Count || _tokens[i].Kind != TokenKind.Identifier)
+        {
+            return false;
+        }
+
+        i++;
+        return i < _tokens.Count && _tokens[i].Kind is TokenKind.Equal or TokenKind.Semicolon;
     }
 
     private Statement ParseDeclarationStatement()
@@ -886,6 +1026,103 @@ public sealed class Parser
         }
 
         return new IfStatement { Condition = condition, Then = then, Else = otherwise, Span = start.To(Current.Span) };
+    }
+
+    private Statement ParseSwitch()
+    {
+        var start = Current.Span;
+        Advance();
+        Expect(TokenKind.LeftParen, "左圆括号");
+        var value = ParseExpression();
+        Expect(TokenKind.RightParen, "右圆括号");
+        Expect(TokenKind.LeftBrace, "左花括号");
+
+        var sections = new List<SwitchSection>();
+        var pendingLabels = new List<Expression>();
+        var pendingDefault = false;
+        var pendingStart = start;
+
+        while (!Check(TokenKind.RightBrace) && !Check(TokenKind.EndOfFile))
+        {
+            var sectionStart = Current.Span;
+            if (Match(TokenKind.KwCase))
+            {
+                if (pendingLabels.Count == 0 && !pendingDefault)
+                {
+                    pendingStart = sectionStart;
+                }
+
+                pendingLabels.Add(ParseExpression());
+                Expect(TokenKind.Colon, "冒号");
+                continue;
+            }
+
+            if (Match(TokenKind.KwDefault))
+            {
+                if (pendingLabels.Count == 0 && !pendingDefault)
+                {
+                    pendingStart = sectionStart;
+                }
+
+                pendingDefault = true;
+                Expect(TokenKind.Colon, "冒号");
+                continue;
+            }
+
+            var statements = new List<Statement>();
+            while (!Check(TokenKind.KwCase) && !Check(TokenKind.KwDefault) && !Check(TokenKind.RightBrace) && !Check(TokenKind.EndOfFile))
+            {
+                var before = _index;
+                try
+                {
+                    var statement = ParseStatement();
+                    if (statement != null)
+                    {
+                        statements.Add(statement);
+                    }
+                }
+                catch (ParseFailedException)
+                {
+                    SynchronizeStatement();
+                }
+
+                if (_index == before)
+                {
+                    Advance();
+                }
+            }
+
+            if (pendingLabels.Count > 0 || pendingDefault)
+            {
+                sections.Add(new SwitchSection
+                {
+                    Labels = pendingLabels,
+                    IsDefault = pendingDefault,
+                    Statements = statements,
+                    Span = pendingStart.To(Current.Span),
+                });
+                pendingLabels = new List<Expression>();
+                pendingDefault = false;
+            }
+            else if (statements.Count > 0)
+            {
+                Report(DiagnosticCodes.ExpectedToken, "switch 体中的语句必须写在 case 或 default 标签之后。", statements[0].Span);
+            }
+        }
+
+        if (pendingLabels.Count > 0 || pendingDefault)
+        {
+            sections.Add(new SwitchSection
+            {
+                Labels = pendingLabels,
+                IsDefault = pendingDefault,
+                Statements = Array.Empty<Statement>(),
+                Span = pendingStart.To(Current.Span),
+            });
+        }
+
+        var close = Expect(TokenKind.RightBrace, "右花括号");
+        return new SwitchStatement { Value = value, Sections = sections, Span = start.To(close.Span) };
     }
 
     private Statement ParseWhile()
@@ -1373,7 +1610,8 @@ public sealed class Parser
     /// <summary>前瞻判断当前位置的左圆括号是否开启一个类型转换，而不是括号表达式。</summary>
     private bool IsCastAhead()
     {
-        var startKind = Peek(1).Kind;
+        var i = _index + 1;
+        var startKind = _tokens[Math.Min(i, _tokens.Count - 1)].Kind;
         var isTypeStart = startKind is TokenKind.KwInt or TokenKind.KwFloat or TokenKind.KwBool or TokenKind.KwString
             or TokenKind.KwChar or TokenKind.KwVoid or TokenKind.Identifier;
         if (!isTypeStart)
@@ -1381,18 +1619,65 @@ public sealed class Parser
             return false;
         }
 
-        var closeIndex = 2;
-        if (Peek(2).Kind == TokenKind.LeftBracket && Peek(3).Kind == TokenKind.RightBracket)
+        if (startKind == TokenKind.Identifier && i + 1 < _tokens.Count && _tokens[i + 1].Kind == TokenKind.Less)
         {
-            closeIndex = 4;
+            // 泛型类型转换：(Box<int>)x
+            var depth = 0;
+            i++;
+            while (i < _tokens.Count)
+            {
+                var kind = _tokens[i].Kind;
+                if (kind == TokenKind.Less)
+                {
+                    depth++;
+                }
+                else if (kind == TokenKind.Greater)
+                {
+                    depth--;
+                }
+                else if (kind == TokenKind.GreaterGreater)
+                {
+                    depth -= 2;
+                }
+                else if (kind == TokenKind.EndOfFile)
+                {
+                    return false;
+                }
+
+                i++;
+                if (depth <= 0)
+                {
+                    break;
+                }
+            }
+
+            if (depth != 0)
+            {
+                return false;
+            }
+        }
+        else
+        {
+            i++;
         }
 
-        if (Peek(closeIndex).Kind != TokenKind.RightParen)
+        if (i + 1 < _tokens.Count && _tokens[i].Kind == TokenKind.LeftBracket && _tokens[i + 1].Kind == TokenKind.RightBracket)
+        {
+            i += 2;
+        }
+
+        if (i >= _tokens.Count || _tokens[i].Kind != TokenKind.RightParen)
         {
             return false;
         }
 
-        return Peek(closeIndex + 1).Kind is
+        i++;
+        if (i >= _tokens.Count)
+        {
+            return false;
+        }
+
+        return _tokens[i].Kind is
             TokenKind.Identifier or TokenKind.IntLiteral or TokenKind.FloatLiteral or TokenKind.StringLiteral or
             TokenKind.CharLiteral or TokenKind.KwTrue or TokenKind.KwFalse or TokenKind.KwNull or TokenKind.KwThis or
             TokenKind.KwNew or TokenKind.LeftParen or TokenKind.Bang or TokenKind.Minus or TokenKind.Plus or
