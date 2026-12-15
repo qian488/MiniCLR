@@ -121,6 +121,8 @@
 - 自动触发：堆高水位超过阈值时回收，回收后阈值上调为存活大小的两倍以上。
 
 **验证**：GC 单元测试 + `VmCollectsGarbageDuringExecution`（验证自动回收确实发生）。
+后续补充了「多轮回收 + 长期存活数组」端到端回归与对象表映射单元回归，修复了
+`ManagedHeap` 列表下标映射失效导致存活对象被误清除的缺陷（见 [known-issues.md](known-issues.md)）。
 
 ---
 
@@ -156,11 +158,11 @@
 
 ## 测试与度量
 
-> 已知但未修复的缺陷见 [known-issues.md](known-issues.md)。测试全绿**不代表**没有缺陷——
-> 现有 GC 测试没有覆盖「多轮回收 + 特定栈布局」的组合。
+> 已知缺陷与修复记录见 [known-issues.md](known-issues.md)。测试全绿**不代表**没有缺陷；
+> 原 GC 缺陷正是因为缺少「多轮回收 + 长期存活对象」的组合用例而漏网，现已补上。
 
 ```
-Passed: 112, Failed: 0, Skipped: 0, Total: 112
+Passed: 114, Failed: 0, Skipped: 0, Total: 114
 ```
 
 测试分布：
@@ -172,11 +174,11 @@ Passed: 112, Failed: 0, Skipped: 0, Total: 112
 | `SemanticTests` | 14 | 类型检查、作用域、诊断码 |
 | `BytecodeTests` | 10 | 指令流不变量 |
 | `VirtualMachineTests` | 25 | 端到端语义 |
-| `GarbageCollectorTests` | 8 | GC |
+| `GarbageCollectorTests` | 10 | GC（含多轮回收回归） |
 | `DebuggerTests` | 11 | 调试 |
 | `RegressionTests` | 18 | 已修复缺陷回归 |
 | `SampleTests` | 8 | 示例程序 |
-| **合计** | **112** | |
+| **合计** | **114** | |
 
 运行方式：
 

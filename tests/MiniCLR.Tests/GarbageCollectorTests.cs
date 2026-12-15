@@ -155,6 +155,62 @@ public class GarbageCollectorTests
         Assert.That(output.ToString(), Is.EqualTo("42"));
     }
 
+    /// <summary>
+    /// 回归：回收会从对象列表中间删除元素，若用「列表下标」记录对象位置，
+    /// 后续元素的登记下标就会失效，清除阶段会按旧下标抹掉另一个存活对象。
+    /// </summary>
+    [Test]
+    public void ClearingDeadObjectsDoesNotCorruptUnrelatedLiveObjects()
+    {
+        var memory = new ManagedMemory();
+        var collector = new MarkSweepCollector(memory);
+        var a = memory.NewObject(0, 1);
+        var b = memory.NewObject(0, 1);
+        var c = memory.NewObject(0, 1);
+        var d = memory.NewObject(0, 1);
+        var e = memory.NewObject(0, 1);
+        memory.Heap.SetSlot(d, HeapLayout.HeaderSlots, 42);
+
+        var first = new TestRoots();
+        first.Handles.Add(a.Index);
+        first.Handles.Add(d.Index);
+        first.Handles.Add(e.Index);
+        collector.Collect(first); // b、c 被回收，d、e 的旧登记下标开始失效
+
+        var f = memory.NewObject(0, 1);
+        memory.Heap.SetSlot(f, HeapLayout.HeaderSlots, 1234);
+
+        var second = new TestRoots();
+        second.Handles.Add(a.Index);
+        second.Handles.Add(e.Index);
+        second.Handles.Add(f.Index);
+        collector.Collect(second); // d 被回收：旧实现会按失效下标清零 f 的内存
+
+        Assert.That(memory.Heap.GetSlot(f, HeapLayout.HeaderSlots), Is.EqualTo(1234), "存活对象的内容不得被其他对象的清除操作破坏");
+        Assert.That(IsLive(memory, f), Is.True);
+        Assert.That(IsLive(memory, d), Is.False);
+    }
+
+    /// <summary>回归：低 GC 阈值 + 两段分配循环 + 长期存活数组（known-issues.md 的复现程序）。</summary>
+    [Test]
+    public void LiveArraySurvivesRepeatedAutomaticCollections()
+    {
+        var output = new StringWriter();
+        var result = RunWithGcThreshold("""
+            int i = 0;
+            while (i < 500) { int[] t = new int[16]; i++; }
+            int[] keep = new int[4];
+            keep[2] = 77;
+            i = 0;
+            while (i < 500) { int[] t = new int[16]; i++; }
+            print(keep[2]);
+            """, gcThreshold: 256, output);
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("77"));
+        Assert.That(result.CollectionCount, Is.GreaterThanOrEqualTo(5), "用例应覆盖多轮回收");
+    }
+
     private static bool IsLive(ManagedMemory memory, ObjectRef reference) =>
         memory.Heap.EnumerateObjects().Any(o => o.Reference.Index == reference.Index);
 

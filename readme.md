@@ -105,7 +105,7 @@ MiniCLR.sln
 │   ├── MiniCLR.Vm/        虚拟机：指令分发、求值栈、调用栈、内建方法
 │   ├── MiniCLR.Debugger/  调试器：断点、单步、变量与调用栈检查
 │   └── MiniCLR.Cli/       命令行工具 miniclr
-├── tests/MiniCLR.Tests/   112 个 NUnit 测试
+├── tests/MiniCLR.Tests/   114 个 NUnit 测试
 ├── tools/MiniCLR.TestRunner/  进程内 NUnit 运行器（见「测试」一节）
 ├── samples/*.mc           示例程序
 ├── docs/                  架构、语言参考、字节码参考、开发路线
@@ -155,7 +155,7 @@ pwsh ./run-tests.ps1 -NoBuild              # 跳过构建
 ```
 
 ```
-Passed: 112, Failed: 0, Skipped: 0, Total: 112
+Passed: 114, Failed: 0, Skipped: 0, Total: 114
 ```
 
 覆盖范围：词法、语法与错误恢复、语义检查与诊断码、字节码不变量、端到端执行、
@@ -208,6 +208,10 @@ GC 存活与回收、调试器断点单步、已修复缺陷回归、示例程�
 **GC 用显式死亡标记。** 类型索引 `0`（`object`）是合法值，所以「已回收」不能用
 清零点位表示，而用 `DeadTypeMarker`（`int.MinValue`）。
 
+**对象表按起始槽位索引，不按下标索引。** 回收会从对象列表中间删除元素，保存「列表下标」
+会让后续对象的登记位置失效，清除阶段就可能抹掉别的存活对象；现在直接维护
+「起始槽位 → 对象大小」的映射，一次清除只触及死对象自己的槽位区间。
+
 更详细的说明见 [docs/architecture.md](docs/architecture.md)。
 
 ---
@@ -221,9 +225,6 @@ GC 存活与回收、调试器断点单步、已修复缺陷回归、示例程�
 
 这些限制都在编译期或文档中显式说明，不会静默产生错误结果。
 
-> **⚠️ 已知缺陷**：在高频分配叠加多轮 GC 的场景下，存在**存活数组被误回收**的问题。
-> 复现条件、已排除项与排查建议记录在 [docs/known-issues.md](docs/known-issues.md)。
-> 常规程序（包括全部示例与测试）不受影响，但长循环分配密集的负载需要留意。
 
 ---
 

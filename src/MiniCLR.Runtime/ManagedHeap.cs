@@ -18,8 +18,11 @@ public sealed class ManagedHeap
     private int _top;
 
     private readonly List<int> _objectStarts = new();
-    private readonly List<int> _objectSizes = new();
-    private readonly Dictionary<int, int> _startToIndex = new();
+
+    // 起始槽位 → 对象大小。不能用「对象在 _objectStarts 中的下标」做映射：
+    // 回收会从列表中间删除对象，后续对象的下标随之改变，字典里的旧下标就指向了
+    // 另一个对象。清除阶段按旧下标清零会抹掉存活对象（多轮 GC 下的数组误回收即由此产生）。
+    private readonly Dictionary<int, int> _startToSize = new();
 
     private readonly List<string> _strings = new();
     private int _gcCount;
@@ -57,7 +60,7 @@ public sealed class ManagedHeap
         for (var i = 0; i < _objectStarts.Count; i++)
         {
             var start = _objectStarts[i];
-            yield return (new ObjectRef(start), _slots[start + HeapLayout.TypeSlot], _slots[start + HeapLayout.SyncSlot], _objectSizes[i]);
+            yield return (new ObjectRef(start), _slots[start + HeapLayout.TypeSlot], _slots[start + HeapLayout.SyncSlot], _startToSize[start]);
         }
     }
 
@@ -78,9 +81,8 @@ public sealed class ManagedHeap
         _slots[start + HeapLayout.AuxSlot] = aux;
         _top += size;
 
-        _startToIndex[start] = _objectStarts.Count;
+        _startToSize[start] = size;
         _objectStarts.Add(start);
-        _objectSizes.Add(size);
         TotalAllocatedSlots += size;
         return new ObjectRef(start);
     }
@@ -159,23 +161,23 @@ public sealed class ManagedHeap
 
     /// <summary>句柄是否指向堆中的对象。</summary>
     public bool IsAlive(ObjectRef reference) =>
-        reference.Index > 0 && reference.Index < _top && _startToIndex.ContainsKey(reference.Index);
+        reference.Index > 0 && reference.Index < _top && _startToSize.ContainsKey(reference.Index);
 
     /// <summary>对象占用的槽位数。</summary>
     public int GetObjectSize(ObjectRef reference) =>
-        _startToIndex.TryGetValue(reference.Index, out var index) ? _objectSizes[index] : 0;
+        _startToSize.TryGetValue(reference.Index, out var size) ? size : 0;
 
     /// <summary>把对象的所有槽清零（清除阶段避免残留句柄造成假引用）。</summary>
     public void ClearObject(ObjectRef reference)
     {
-        if (!_startToIndex.TryGetValue(reference.Index, out var index))
+        if (!_startToSize.TryGetValue(reference.Index, out var size))
         {
             return;
         }
 
-        Array.Clear(_slots, _objectStarts[index], _objectSizes[index]);
+        Array.Clear(_slots, reference.Index, size);
         // 类型槽写入「已死」标记：不能用 0，因为 0 是合法的类型索引（object）。
-        _slots[_objectStarts[index] + HeapLayout.TypeSlot] = HeapLayout.DeadTypeMarker;
+        _slots[reference.Index + HeapLayout.TypeSlot] = HeapLayout.DeadTypeMarker;
     }
 
     /// <summary>
@@ -190,9 +192,8 @@ public sealed class ManagedHeap
             var start = _objectStarts[i];
             if (IsCleared(start))
             {
-                _startToIndex.Remove(start);
+                _startToSize.Remove(start);
                 _objectStarts.RemoveAt(i);
-                _objectSizes.RemoveAt(i);
                 collected++;
             }
         }
@@ -201,12 +202,11 @@ public sealed class ManagedHeap
         while (_objectStarts.Count > 0)
         {
             var lastStart = _objectStarts[^1];
-            var lastEnd = lastStart + _objectSizes[^1];
+            var lastEnd = lastStart + _startToSize[lastStart];
             if (lastEnd == _top && IsCleared(lastStart))
             {
-                _startToIndex.Remove(lastStart);
+                _startToSize.Remove(lastStart);
                 _objectStarts.RemoveAt(_objectStarts.Count - 1);
-                _objectSizes.RemoveAt(_objectStarts.Count);
                 collected++;
                 continue;
             }
@@ -217,9 +217,9 @@ public sealed class ManagedHeap
         // 收缩后重新计算高水位：必须是「所有存活对象的末尾」与 1 的最大值。
         // 直接把它设为最后一个空洞的起点是错的——后面的存活对象会掉到 _top 之外而被判为非法句柄。
         var newTop = 1;
-        for (var i = 0; i < _objectStarts.Count; i++)
+        foreach (var start in _objectStarts)
         {
-            var end = _objectStarts[i] + _objectSizes[i];
+            var end = start + _startToSize[start];
             if (end > newTop)
             {
                 newTop = end;
