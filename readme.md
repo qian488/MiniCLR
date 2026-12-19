@@ -83,7 +83,7 @@ print(player.hp);      // 80
 
 除此之外还支持：
 
-- **类型**：`int` `float` `bool` `char` `string` `T[]` 类与接口
+- **类型**：`int` `float` `bool` `char` `string` `T[]` 类与接口，以及 `Box<T>` 等类级泛型容器
 - **控制流**：`if/else`、`switch/case/default`、`while`、`for`、`foreach`、`break`、`continue`
 - **面向对象**：字段、方法、构造函数（含 `: base(...)`）、静态成员、
   属性（含自动属性）、继承、`virtual/override` 虚分派、`interface`
@@ -91,7 +91,7 @@ print(player.hp);      // 80
   内建异常（空引用 / 越界 / 除零 / 栈溢出 / 类型转换 / 断言）
 - **字符串**：拼接、`Length`、`ToUpper`、`Substring`、`IndexOf`、`Contains`、
   `Split` 等 12 个内建方法；`==` 按内容比较
-- **方法**：`params` 可变参数（尾部实参自动打包为数组）
+- **方法**：`params` 可变参数可接收已有数组，或将尾部实参自动打包为数组
 - **垃圾回收**：自动触发标记压缩 GC，整理堆中间的空洞并释放宿主字符串，存活对象的句柄保持稳定
 
 ---
@@ -108,6 +108,7 @@ MiniCLR.sln
 │   └── MiniCLR.Cli/       命令行工具 miniclr
 ├── tests/MiniCLR.Tests/   NUnit 测试
 ├── tools/MiniCLR.TestRunner/  进程内 NUnit 运行器（见「测试」一节）
+├── tools/MiniCLR.Benchmarks/  性能基准工具
 ├── samples/*.mc           示例程序
 ├── docs/                  架构、语言参考、字节码参考、开发路线
 └── run-tests.ps1          一键构建 + 全量测试
@@ -159,6 +160,12 @@ pwsh ./run-tests.ps1 -NoBuild -Filter BenchmarkInterpretedLoop -Diagnose
 `-Filter` 按测试全名做不区分大小写的子串匹配。`-Diagnose` 显示测试输出，包括性能用例的指令数、吞吐和 GC 次数。
 脚本优先构建解决方案，失败时逐个构建工程。测试通过进程内 NUnit 运行器执行，兼容无法启动 VSTest `testhost` 的受限环境。
 
+运行内置性能场景：
+
+```powershell
+dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --quick
+```
+
 ---
 
 ## 文档
@@ -168,6 +175,7 @@ pwsh ./run-tests.ps1 -NoBuild -Filter BenchmarkInterpretedLoop -Diagnose
 - [docs/bytecode.md](docs/bytecode.md) —— 指令集、栈布局、调用约定、反汇编示例
 - [docs/roadmap.md](docs/roadmap.md) —— 9 个开发阶段的目标、实现位置与验证方式
 - [docs/known-issues.md](docs/known-issues.md) —— 已知缺陷、复现条件与后续工作
+- [docs/benchmarks.md](docs/benchmarks.md) —— 性能场景、测量方法和历史基线
 
 ---
 
@@ -206,8 +214,7 @@ pwsh ./run-tests.ps1 -NoBuild -Filter BenchmarkInterpretedLoop -Diagnose
 - 纯解释执行，无 JIT / 寄存器分配
 - GC 在安全点暂停解释执行，并保守扫描栈和静态存储中的候选句柄
 - 静态初始化在程序启动时全部执行（非惰性）
-- 不支持：三元运算符、顶层函数、方法重载、泛型（含泛型容器，`Box<T>` 会给出
-  `MC1004` 明确诊断）、委托、`struct`、命名空间
+- 暂无三元运算符、顶层函数、用户方法重载、泛型方法、泛型接口、泛型约束、委托、`struct` 或命名空间
 
 异常处理、GC 和语言子集的边界见 [docs/known-issues.md](docs/known-issues.md)。
 

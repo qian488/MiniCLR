@@ -39,7 +39,8 @@ $projects = @(
     "src/MiniCLR.Debugger",
     "src/MiniCLR.Cli",
     "tests/MiniCLR.Tests",
-    "tools/MiniCLR.TestRunner"
+    "tools/MiniCLR.TestRunner",
+    "tools/MiniCLR.Benchmarks"
 )
 
 if (-not $NoBuild) {

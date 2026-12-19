@@ -62,7 +62,7 @@ public sealed class ExecutionResult
     public required int PeakStackSlots { get; init; }
 
     /// <summary>错误信息（简写）。</summary>
-    public string? ErrorMessage => Diagnostics.Count > 0 ? Diagnostics[^1].Message : null;
+    public string? ErrorMessage => Diagnostics.LastOrDefault(d => d.Severity == Core.Diagnostics.DiagnosticSeverity.Error)?.Message;
 }
 
 /// <summary>可执行映像：方法表、类型表、静态存储与常量池。</summary>

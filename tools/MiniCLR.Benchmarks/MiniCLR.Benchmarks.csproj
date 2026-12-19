@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>MiniCLR.Benchmarks</RootNamespace>
+    <AssemblyName>MiniCLR.Benchmarks</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <RollForward>Major</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\MiniCLR.Core\MiniCLR.Core.csproj" />
+    <ProjectReference Include="..\..\src\MiniCLR.Runtime\MiniCLR.Runtime.csproj" />
+    <ProjectReference Include="..\..\src\MiniCLR.Vm\MiniCLR.Vm.csproj" />
+  </ItemGroup>
+</Project>

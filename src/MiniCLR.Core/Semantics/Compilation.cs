@@ -52,6 +52,7 @@ public sealed class Compilation
     public MethodSymbol RuntimeStringFormat { get; internal set; } = null!;
     public MethodSymbol RuntimeCharToString { get; internal set; } = null!;
     public MethodSymbol RuntimeArrayClear { get; internal set; } = null!;
+    public MethodSymbol RuntimeStringEquals { get; internal set; } = null!;
 
     public MethodSymbol RuntimeDivZero { get; internal set; } = null!;
     public MethodSymbol RuntimeStackOverflow { get; internal set; } = null!;
@@ -114,6 +115,7 @@ public sealed class Compilation
         RuntimeStringFormat = _methods["$string_format"];
         RuntimeCharToString = _methods["$char_to_string"];
         RuntimeArrayClear = _methods["$array_clear"];
+        RuntimeStringEquals = _methods["$string_equals"];
 
         RuntimeDivZero = _methods["$div_zero"];
         RuntimeStackOverflow = _methods["$stack_overflow"];

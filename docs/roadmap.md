@@ -156,6 +156,10 @@
 
 已知限制和回归用例见 [known-issues.md](known-issues.md)。
 
+在基础开发阶段之后，编译器新增了 `switch/case/default`、`params` 和编译期单态化的类级泛型。
+运行时支持双槽字段与数组类型布局，并以标记压缩算法回收堆中间的空洞。语言特性回归集中在
+`tests/MiniCLR.Tests/LanguageFeatureTests.cs`。
+
 ```powershell
 pwsh ./run-tests.ps1
 pwsh ./run-tests.ps1 -Filter GarbageCollectorTests
@@ -163,3 +167,4 @@ pwsh ./run-tests.ps1 -NoBuild -Filter BenchmarkInterpretedLoop -Diagnose
 ```
 
 脚本优先构建解决方案，遇到构建失败时逐个构建工程，然后通过进程内 NUnit 运行器执行测试。
+基准工具与历史测量记录见 [benchmarks.md](benchmarks.md)。

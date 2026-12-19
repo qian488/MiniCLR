@@ -133,6 +133,9 @@ internal sealed class SemanticAnalyzer
         BoundTryStatement attempt =>
             (attempt.FinallyBlock is { } cleanup && EndsWithReturn(cleanup)) ||
             (EndsWithReturn(attempt.TryBlock) && (attempt.CatchBlock is null || EndsWithReturn(attempt.CatchBlock))),
+        BoundSwitchStatement switchStatement =>
+            switchStatement.Sections.Any(s => s.IsDefault) &&
+            switchStatement.Sections.All(s => s.Body.Statements.Count > 0 && EndsWithReturn(s.Body.Statements[^1])),
         _ => false,
     };
 
@@ -158,6 +161,7 @@ internal sealed class SemanticAnalyzer
         private readonly Dictionary<int, string> _slotNames = new();
         private int _nextSlot;
         private readonly Stack<int> _loopFinallyDepths = new();
+        private readonly Stack<int> _breakFinallyDepths = new();
         private int _finallyDepth;
 
         public MethodBinder(SemanticAnalyzer analyzer, MethodSymbol method)
@@ -272,8 +276,10 @@ internal sealed class SemanticAnalyzer
                     {
                         var condition = BindCondition(whileStatement.Condition, "while");
                         _loopFinallyDepths.Push(_finallyDepth);
+                        _breakFinallyDepths.Push(_finallyDepth);
                         var body = BindStatement(whileStatement.Body) ?? new BoundBlockStatement { Statements = Array.Empty<BoundStatement>(), Span = whileStatement.Body.Span };
                         _loopFinallyDepths.Pop();
+                        _breakFinallyDepths.Pop();
                         return new BoundWhileStatement { Condition = condition, Body = body, Span = whileStatement.Span };
                     }
 
@@ -284,8 +290,10 @@ internal sealed class SemanticAnalyzer
                         var condition = forStatement.Condition != null ? BindCondition(forStatement.Condition, "for") : null;
                         var increment = forStatement.Increment != null ? BindExpression(forStatement.Increment) : null;
                         _loopFinallyDepths.Push(_finallyDepth);
+                        _breakFinallyDepths.Push(_finallyDepth);
                         var body = BindStatement(forStatement.Body) ?? new BoundBlockStatement { Statements = Array.Empty<BoundStatement>(), Span = forStatement.Body.Span };
                         _loopFinallyDepths.Pop();
+                        _breakFinallyDepths.Pop();
                         PopScope();
                         return new BoundForStatement
                         {
@@ -331,11 +339,11 @@ internal sealed class SemanticAnalyzer
                     }
 
                 case BreakStatement breakStatement:
-                    CheckLoopTransfer("break", breakStatement.Span);
+                    CheckControlTransfer(_breakFinallyDepths, "break", "循环或 switch", breakStatement.Span);
                     return new BoundBreakStatement { Span = breakStatement.Span };
 
                 case ContinueStatement continueStatement:
-                    CheckLoopTransfer("continue", continueStatement.Span);
+                    CheckControlTransfer(_loopFinallyDepths, "continue", "循环", continueStatement.Span);
                     return new BoundContinueStatement { Span = continueStatement.Span };
 
                 case ThrowStatement throwStatement:
@@ -373,142 +381,16 @@ internal sealed class SemanticAnalyzer
             }
         }
 
-        private void CheckLoopTransfer(string keyword, SourceSpan span)
+        private void CheckControlTransfer(Stack<int> scopes, string keyword, string context, SourceSpan span)
         {
-            if (!_loopFinallyDepths.TryPeek(out var targetFinallyDepth))
+            if (!scopes.TryPeek(out var targetFinallyDepth))
             {
-                Error(DiagnosticCodes.ControlFlowViolation, keyword + " 只能出现在循环中。", span);
+                Error(DiagnosticCodes.ControlFlowViolation, keyword + " 只能出现在" + context + "中。", span);
             }
             else if (targetFinallyDepth < _finallyDepth)
             {
                 Error(DiagnosticCodes.ControlFlowViolation, "不能使用 " + keyword + " 跳出 finally 块。", span);
             }
-        }
-
-        /// <summary>
-        /// 绑定 switch 语句。降级为「判别式存临时槽 + if/else 链」，
-        /// 这样无需新增字节码指令，且判别式只求值一次。
-        /// </summary>
-        private BoundStatement BindSwitch(SwitchStatement statement)
-        {
-            var statements = new List<BoundStatement>();
-            PushScope();
-
-            var value = BindExpression(statement.Value);
-            if (value is null || value.Type.IsErrorType() || value.Type.IsVoid)
-            {
-                PopScope();
-                return new BoundBlockStatement { Statements = statements, Span = statement.Span };
-            }
-
-            // 判别式存入临时局部变量，保证只求值一次；用不太可能冲突的内部名。
-            var temp = AllocateLocal("$switch$" + _nextSlot, value.Type, isReadOnly: true, statement.Value.Span);
-            statements.Add(new BoundVariableDeclaration { Variable = temp, Initializer = value, Span = statement.Value.Span });
-
-            var tempRead = new BoundLocalReadExpression { Variable = temp, Type = value.Type, Span = statement.Value.Span };
-
-            BoundStatement? fallback = null;
-            var defaultBody = statement.Cases.FirstOrDefault(c => c.IsDefault);
-            if (defaultBody is not null)
-            {
-                fallback = BindCaseBody(defaultBody);
-            }
-
-            // 从后往前构造 if/else 链：每个非 default case 变成一次相等比较。
-            for (var i = statement.Cases.Count - 1; i >= 0; i--)
-            {
-                var switchCase = statement.Cases[i];
-                if (switchCase.IsDefault || switchCase.Label is null)
-                {
-                    continue;
-                }
-
-                var label = BindExpression(switchCase.Label);
-                if (label is null || label.Type.IsErrorType())
-                {
-                    continue;
-                }
-
-                var equality = MakeSwitchEquality(tempRead, label, switchCase.Label.Span);
-                if (equality is null)
-                {
-                    continue;
-                }
-
-                var body = BindCaseBody(switchCase);
-                fallback = new BoundIfStatement
-                {
-                    Condition = equality,
-                    Then = body,
-                    Else = fallback,
-                    Span = switchCase.Label.Span,
-                };
-            }
-
-            if (fallback is not null)
-            {
-                statements.Add(fallback);
-            }
-
-            PopScope();
-            return new BoundBlockStatement { Statements = statements, Span = statement.Span };
-        }
-
-        private BoundStatement BindCaseBody(SwitchCase switchCase)
-        {
-            var bound = new List<BoundStatement>();
-            foreach (var item in switchCase.Statements)
-            {
-                var statement = BindStatement(item);
-                if (statement is not null)
-                {
-                    bound.Add(statement);
-                }
-            }
-
-            return new BoundBlockStatement { Statements = bound, Span = SourceSpan.None };
-        }
-
-        /// <summary>为 switch 构造判别式与标签常量的相等比较；类型不兼容时给出诊断并返回 null。</summary>
-        private BoundExpression? MakeSwitchEquality(BoundExpression left, BoundExpression right, SourceSpan span)
-        {
-            var target = left.Type;
-            var converted = BindImplicitConversion(right, target, span, "switch case 标签");
-            if (converted is null)
-            {
-                Error(DiagnosticCodes.TypeMismatch, "case 标签类型 " + right.Type + " 与 switch 判别式类型 " + target + " 不兼容。", span);
-                return null;
-            }
-
-            if (target.IsBool)
-            {
-                return Make(BinaryKind.EqualBool, left, converted, TypeSymbol.Bool, span);
-            }
-
-            if (target.IsFloat)
-            {
-                return Make(BinaryKind.EqualFloat, left, converted, TypeSymbol.Bool, span);
-            }
-
-            if (target.IsInt || target.IsChar)
-            {
-                return Make(BinaryKind.EqualInt, left, converted, TypeSymbol.Bool, span);
-            }
-
-            if (target.IsReferenceLike)
-            {
-                return new BoundBinaryExpression
-                {
-                    Operator = BoundBinaryOperator.Create(BinaryKind.EqualReference, _compilation.ObjectType.Type, _compilation.ObjectType.Type, TypeSymbol.Bool, _compilation.ObjectType.Type),
-                    Left = left,
-                    Right = converted,
-                    Type = TypeSymbol.Bool,
-                    Span = span,
-                };
-            }
-
-            Error(DiagnosticCodes.InvalidOperandTypes, "switch 判别式类型 " + target + " 不支持相等比较。", span);
-            return null;
         }
 
         private BoundVariableDeclaration? BindVariableDeclaration(VariableDeclarationStatement declaration)
@@ -611,8 +493,10 @@ internal sealed class SemanticAnalyzer
             var indexVariable = AllocateLocal("$i", TypeSymbol.Int, isReadOnly: false, statement.Span);
             var variable = AllocateLocal(statement.Variable, elementType, isReadOnly: false, statement.Span);
             _loopFinallyDepths.Push(_finallyDepth);
+            _breakFinallyDepths.Push(_finallyDepth);
             var body = BindStatement(statement.Body) ?? new BoundBlockStatement { Statements = Array.Empty<BoundStatement>(), Span = statement.Body.Span };
             _loopFinallyDepths.Pop();
+            _breakFinallyDepths.Pop();
             PopScope();
 
             return new BoundForeachStatement
@@ -625,6 +509,189 @@ internal sealed class SemanticAnalyzer
                 Span = statement.Span,
             };
         }
+
+        private BoundStatement BindSwitch(SwitchStatement statement)
+        {
+            var value = BindExpression(statement.Value);
+            if (value is null)
+            {
+                return new BoundBlockStatement { Statements = Array.Empty<BoundStatement>(), Span = statement.Span };
+            }
+
+            var switchType = value.Type;
+            var isString = switchType.IsString;
+            if (!isString && !switchType.IsInt && !switchType.IsChar && !switchType.IsBool && !switchType.IsErrorType())
+            {
+                Error(DiagnosticCodes.TypeMismatch, "switch 的表达式必须是 int、char、bool 或 string，实际为 " + switchType + "。", statement.Value.Span);
+            }
+
+            if (switchType.IsChar)
+            {
+                // char 与 int 在栈上都占 1 槽，统一按 int 比较。
+                value = Convert(value, TypeSymbol.Int);
+                switchType = TypeSymbol.Int;
+            }
+
+            var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            var hasDefault = false;
+            var sections = new List<BoundSwitchSection>();
+
+            foreach (var sectionAst in statement.Sections)
+            {
+                if (sectionAst.IsDefault)
+                {
+                    if (hasDefault)
+                    {
+                        Error(DiagnosticCodes.ControlFlowViolation, "switch 语句只能有一个 default 分支。", sectionAst.Span);
+                    }
+
+                    hasDefault = true;
+                }
+
+                var labels = new List<BoundExpression>();
+                foreach (var labelAst in sectionAst.Labels)
+                {
+                    var label = BindExpression(labelAst);
+                    if (label is null)
+                    {
+                        continue;
+                    }
+
+                    if (switchType.IsErrorType())
+                    {
+                        labels.Add(label);
+                        continue;
+                    }
+
+                    var constant = TryFoldSwitchConstant(label);
+                    if (constant is null)
+                    {
+                        Error(DiagnosticCodes.ControlFlowViolation, "case 标签必须是编译期常量。", labelAst.Span);
+                        continue;
+                    }
+
+                    string key;
+                    if (isString)
+                    {
+                        if (!label.Type.IsString && !label.Type.IsErrorType())
+                        {
+                            Error(DiagnosticCodes.TypeMismatch, "case 标签类型 " + label.Type + " 与 switch 表达式类型 string 不匹配。", labelAst.Span);
+                            continue;
+                        }
+
+                        if (constant is not string text)
+                        {
+                            Error(DiagnosticCodes.ControlFlowViolation, "case 标签必须是编译期常量。", labelAst.Span);
+                            continue;
+                        }
+
+                        key = "s:" + text;
+                    }
+                    else if (switchType.IsBool)
+                    {
+                        if (!label.Type.IsBool && !label.Type.IsErrorType())
+                        {
+                            Error(DiagnosticCodes.TypeMismatch, "case 标签类型 " + label.Type + " 与 switch 表达式类型 bool 不匹配。", labelAst.Span);
+                            continue;
+                        }
+
+                        key = "b:" + ((constant is bool flag && flag) ? "1" : "0");
+                    }
+                    else
+                    {
+                        int intValue;
+                        if (constant is char character)
+                        {
+                            intValue = character;
+                            label = Convert(label, TypeSymbol.Int);
+                        }
+                        else if (constant is int number)
+                        {
+                            intValue = number;
+                        }
+                        else
+                        {
+                            Error(DiagnosticCodes.TypeMismatch, "case 标签必须是整数（或 char）常量，实际类型为 " + label.Type + "。", labelAst.Span);
+                            continue;
+                        }
+
+                        if (label.Type.IsChar)
+                        {
+                            label = Convert(label, TypeSymbol.Int);
+                        }
+                        else if (!label.Type.IsInt && !label.Type.IsErrorType())
+                        {
+                            Error(DiagnosticCodes.TypeMismatch, "case 标签类型 " + label.Type + " 与 switch 表达式类型 " + switchType + " 不匹配。", labelAst.Span);
+                            continue;
+                        }
+
+                        key = "i:" + intValue.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    }
+
+                    if (!seenKeys.Add(key))
+                    {
+                        Error(DiagnosticCodes.ControlFlowViolation, "switch 语句中存在重复的 case 标签值。", labelAst.Span);
+                    }
+
+                    labels.Add(label);
+                }
+
+                PushScope();
+                _breakFinallyDepths.Push(_finallyDepth);
+                var statements = BindStatements(sectionAst.Statements);
+                _breakFinallyDepths.Pop();
+                PopScope();
+                var body = new BoundBlockStatement { Statements = statements.Statements, Span = sectionAst.Span };
+
+                // C# 语义：非空分支不允许贯穿到下一个分支，必须以 break / return / throw / continue 结束。
+                if (sectionAst.Statements.Count > 0 && !EndsWithSwitchTerminator(body))
+                {
+                    Error(
+                        DiagnosticCodes.ControlFlowViolation,
+                        "switch 分支必须以 break、return、throw 或 continue 结束（不允许贯穿到下一个 case）。",
+                        sectionAst.Span);
+                }
+
+                sections.Add(new BoundSwitchSection
+                {
+                    Labels = labels,
+                    IsDefault = sectionAst.IsDefault,
+                    Body = body,
+                    Span = sectionAst.Span,
+                });
+            }
+
+            return new BoundSwitchStatement
+            {
+                Value = value,
+                Sections = sections,
+                Span = statement.Span,
+            };
+        }
+
+        /// <summary>分支体是否以终止 switch 分支的跳转结束（break / continue / return / throw）。</summary>
+        private static bool EndsWithSwitchTerminator(BoundStatement statement) => statement switch
+        {
+            BoundBreakStatement or BoundContinueStatement or BoundReturnStatement or BoundThrowStatement => true,
+            BoundBlockStatement block => block.Statements.Count > 0 && EndsWithSwitchTerminator(block.Statements[^1]),
+            BoundIfStatement { Else: { } otherwise } branch => EndsWithSwitchTerminator(branch.Then) && EndsWithSwitchTerminator(otherwise),
+            BoundTryStatement attempt =>
+                (attempt.FinallyBlock is { } cleanup && EndsWithReturn(cleanup)) ||
+                (EndsWithSwitchTerminator(attempt.TryBlock) && (attempt.CatchBlock is null || EndsWithSwitchTerminator(attempt.CatchBlock))),
+            _ => false,
+        };
+
+        /// <summary>尝试把 case 标签折叠为编译期常量。</summary>
+        private static object? TryFoldSwitchConstant(BoundExpression expression) => expression switch
+        {
+            BoundLiteralExpression literal => literal.Value,
+            BoundStringLiteralExpression text => text.Value,
+            BoundConversionExpression { Kind: ConversionKind.CharToInt, Operand: BoundLiteralExpression { Value: char character } } => (int)character,
+            BoundUnaryExpression { Operator: UnaryKind.NegateInt, Operand: BoundLiteralExpression { Value: int number } } => -number,
+            BoundUnaryExpression { Operator: UnaryKind.BitwiseNotInt, Operand: BoundLiteralExpression { Value: int number } } => ~number,
+            BoundUnaryExpression { Operator: UnaryKind.Identity, Operand: BoundLiteralExpression { Value: char character } } => (int)character,
+            _ => null,
+        };
 
         private BoundStatement BindTry(TryStatement statement)
         {
@@ -1932,80 +1999,112 @@ internal sealed class SemanticAnalyzer
             SourceSpan span,
             bool allowVirtualDispatch = true)
         {
-            var boundArguments = new List<BoundExpression>();
-            var parameterCount = method.Parameters.Count;
-            var paramsParameter = parameterCount > 0 && method.Parameters[^1].IsParams
-                ? method.Parameters[^1]
-                : null;
-            var fixedCount = paramsParameter is null ? parameterCount : parameterCount - 1;
+            var parameters = method.Parameters;
+            var paramsParameter = method.ParamsParameter;
+            var paramsIndex = paramsParameter is null ? -1 : parameters.Count - 1;
 
-            // params 调用：实参数量至少与固定参数一样多，多余的打包进数组。
-            var countMatches = paramsParameter is not null
-                ? argumentExpressions.Count >= fixedCount
-                : argumentExpressions.Count == parameterCount;
-            if (!countMatches)
+            // 先绑定全部实参表达式（保持从左到右的求值与诊断顺序）。
+            var rawArguments = new List<BoundExpression?>(argumentExpressions.Count);
+            foreach (var expression in argumentExpressions)
+            {
+                rawArguments.Add(BindExpression(expression));
+            }
+
+            // params 调用形式判定：
+            //  - 实参个数与参数个数不同 → 展开为数组；
+            //  - 实参个数相同但最后一个实参不是 params 数组类型 → 同样展开（例如 Foo(1) / Foo(1, 2)）。
+            var isExpanded = paramsIndex >= 0 && argumentExpressions.Count != parameters.Count;
+            if (paramsIndex >= 0 && argumentExpressions.Count == parameters.Count && rawArguments[paramsIndex] is { } lastArgument)
+            {
+                isExpanded = !lastArgument.Type.IsErrorType() && !parameters[paramsIndex].Type.IsAssignableFrom(lastArgument.Type);
+            }
+
+            if (paramsIndex < 0)
+            {
+                if (argumentExpressions.Count != parameters.Count)
+                {
+                    Error(
+                        DiagnosticCodes.WrongArgumentCount,
+                        "方法 '" + method.Name + "' 需要 " + parameters.Count + " 个参数，但提供了 " + argumentExpressions.Count + " 个。",
+                        span);
+                }
+            }
+            else if (argumentExpressions.Count < paramsIndex)
             {
                 Error(
                     DiagnosticCodes.WrongArgumentCount,
-                    "方法 '" + method.Name + "' 需要 " + parameterCount + " 个参数，但提供了 " + argumentExpressions.Count + " 个。",
+                    "方法 '" + method.Name + "' 至少需要 " + paramsIndex + " 个参数，但提供了 " + argumentExpressions.Count + " 个。",
                     span);
             }
 
-            for (var i = 0; i < argumentExpressions.Count; i++)
+            var boundArguments = new List<BoundExpression>();
+            if (paramsIndex >= 0 && isExpanded)
             {
-                var bound = BindExpression(argumentExpressions[i]);
-                if (bound is null)
+                // 固定参数：做隐式转换。
+                for (var i = 0; i < paramsIndex && i < rawArguments.Count; i++)
                 {
-                    continue;
+                    if (rawArguments[i] is not { } bound)
+                    {
+                        continue;
+                    }
+
+                    boundArguments.Add(BindImplicitConversion(bound, parameters[i].Type, argumentExpressions[i].Span, "参数 '" + parameters[i].Name + "'"));
                 }
 
-                if (i < fixedCount)
+                // 补齐缺失的固定参数（已报告参数个数错误，这里只保证树结构稳定）。
+                while (boundArguments.Count < paramsIndex)
                 {
-                    bound = BindImplicitConversion(bound, method.Parameters[i].Type, argumentExpressions[i].Span, "参数 '" + method.Parameters[i].Name + "'") ?? bound;
-                }
-                else if (paramsParameter is not null && paramsParameter.Type.ElementType is { } elementType)
-                {
-                    bound = BindImplicitConversion(bound, elementType, argumentExpressions[i].Span, "params '" + paramsParameter.Name + "' 的元素") ?? bound;
-                }
-
-                boundArguments.Add(bound);
-            }
-
-            if (paramsParameter is not null && paramsParameter.Type.ElementType is { } paramsElementType)
-            {
-                while (boundArguments.Count < fixedCount)
-                {
-                    var parameter = method.Parameters[boundArguments.Count];
+                    var parameter = parameters[boundArguments.Count];
                     boundArguments.Add(new BoundLiteralExpression { Value = DefaultValueOf(parameter.Type), Type = parameter.Type, Span = span });
                 }
 
-                // 把第 fixedCount 个及之后的实参打包成一个新数组。
-                var packed = new List<BoundExpression>();
-                for (var i = fixedCount; i < boundArguments.Count; i++)
+                // 剩余实参逐个转换为元素类型，打包成数组。
+                var arrayType = parameters[paramsIndex].Type;
+                var elementType = arrayType.ElementType ?? _compilation.ObjectType.Type;
+                var elements = new List<BoundExpression>();
+                for (var i = paramsIndex; i < rawArguments.Count; i++)
                 {
-                    packed.Add(boundArguments[i]);
+                    if (rawArguments[i] is not { } bound)
+                    {
+                        continue;
+                    }
+
+                    elements.Add(BindImplicitConversion(bound, elementType, argumentExpressions[i].Span, "params 参数 '" + parameters[paramsIndex].Name + "' 的元素"));
                 }
 
-                boundArguments.RemoveRange(fixedCount, boundArguments.Count - fixedCount);
-                boundArguments.Add(new BoundNewArrayExpression
+                boundArguments.Add(new BoundParamsArrayExpression
                 {
-                    ElementType = paramsElementType,
-                    Type = paramsParameter.Type,
-                    Length = new BoundLiteralExpression { Value = packed.Count, Type = TypeSymbol.Int, Span = span },
-                    Initializers = packed,
+                    ElementType = elementType,
+                    Elements = elements,
+                    Type = arrayType,
                     Span = span,
                 });
             }
             else
             {
-                // 补齐缺失 / 多余的参数（已报告错误，这里只保证树结构稳定）。
-                while (boundArguments.Count < parameterCount)
+                for (var i = 0; i < rawArguments.Count; i++)
                 {
-                    var parameter = method.Parameters[boundArguments.Count];
+                    if (rawArguments[i] is not { } bound)
+                    {
+                        continue;
+                    }
+
+                    if (i < parameters.Count)
+                    {
+                        bound = BindImplicitConversion(bound, parameters[i].Type, argumentExpressions[i].Span, "参数 '" + parameters[i].Name + "'");
+                    }
+
+                    boundArguments.Add(bound);
+                }
+
+                // 补齐缺失 / 多余的参数（已报告错误，这里只保证树结构稳定）。
+                while (boundArguments.Count < parameters.Count)
+                {
+                    var parameter = parameters[boundArguments.Count];
                     boundArguments.Add(new BoundLiteralExpression { Value = DefaultValueOf(parameter.Type), Type = parameter.Type, Span = span });
                 }
 
-                while (boundArguments.Count > parameterCount)
+                while (boundArguments.Count > parameters.Count)
                 {
                     boundArguments.RemoveAt(boundArguments.Count - 1);
                 }
@@ -2503,6 +2602,38 @@ internal sealed class SemanticAnalyzer
             {
                 Error(DiagnosticCodes.UndefinedType, "无效的类型名。", reference.Span);
                 return null;
+            }
+
+            // 1. 泛型类型实例中的类型参数（T 等）：替换为当前类的类型实参。
+            var bindings = _method.DeclaringType.TypeBindings;
+            if (reference.TypeArguments.Count == 0 && bindings.TryGetValue(reference.Name, out var boundType))
+            {
+                return reference.IsArray ? TypeSymbol.MakeArray(boundType) : boundType;
+            }
+
+            // 2. 泛型实例化：Box<int> → 编译期已单态化登记的类型 "Box<int>"。
+            if (reference.TypeArguments.Count > 0)
+            {
+                var argumentNames = new List<string>(reference.TypeArguments.Count);
+                foreach (var argumentReference in reference.TypeArguments)
+                {
+                    var argument = ResolveType(argumentReference);
+                    if (argument is null)
+                    {
+                        return null;
+                    }
+
+                    argumentNames.Add(argument.Name);
+                }
+
+                var mangledName = reference.Name + "<" + string.Join(", ", argumentNames) + ">";
+                if (!_compilation.Types.TryGetValue(mangledName, out var genericInfo))
+                {
+                    Error(DiagnosticCodes.UndefinedType, "未定义的类型 '" + mangledName + "'。", reference.Span);
+                    return null;
+                }
+
+                return reference.IsArray ? TypeSymbol.MakeArray(genericInfo.Type) : genericInfo.Type;
             }
 
             if (!_compilation.Types.TryGetValue(reference.Name, out var info))

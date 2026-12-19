@@ -377,14 +377,12 @@ public sealed partial class VirtualMachine : IGcRoots
                 CurrentLocation(),
                 CompilationStage.Execution));
 
-            // 追加调用栈信息，便于定位。
-            var trace = GetStackTrace();
-            if (trace.Count > 1)
+            if (signal.MiniStackTrace.Count > 1)
             {
                 diagnostics.Add(new Diagnostic(
                     DiagnosticCodes.UncaughtException,
                     DiagnosticSeverity.Info,
-                    "调用栈：" + string.Join(" <- ", trace.Select(f => f.Method.Name)),
+                    "调用栈：" + string.Join(" <- ", signal.MiniStackTrace),
                     CurrentLocation(),
                     CompilationStage.Execution));
             }
@@ -542,11 +540,14 @@ public sealed class VmRuntimeException : Exception
     public RuntimeExceptionKind Kind { get; }
 }
 
-/// <summary>未捕获异常信号（携带消息，由入口处转为诊断）。</summary>
+/// <summary>未捕获异常信号携带异常消息与原始 MiniCLR 调用栈。</summary>
 internal sealed class UncaughtExceptionSignal : Exception
 {
-    public UncaughtExceptionSignal(string message)
+    public UncaughtExceptionSignal(string message, IReadOnlyList<string> miniStackTrace)
         : base(message)
     {
+        MiniStackTrace = miniStackTrace;
     }
+
+    public IReadOnlyList<string> MiniStackTrace { get; }
 }

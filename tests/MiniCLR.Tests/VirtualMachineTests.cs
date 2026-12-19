@@ -528,6 +528,11 @@ public class VirtualMachineTests
         Assert.That(result.Success, Is.False);
         Assert.That(result.Diagnostics[0].Message, Does.Contain("original"));
         Assert.That(result.Diagnostics[0].Span.StartLine, Is.EqualTo(3));
+        Assert.That(result.ErrorMessage, Does.Contain("original"));
+        var trace = result.Diagnostics.Single(d => d.Severity == DiagnosticSeverity.Info);
+        Assert.That(trace.Message, Does.Contain("M.Fail:3").And.Contain("<main>:8"));
+        var stackInfo = result.Diagnostics.Single(d => d.Severity == DiagnosticSeverity.Info);
+        Assert.That(stackInfo.Message, Does.Contain("Fail:3").And.Contain("<main>:8"));
     }
 
     [Test]
@@ -687,6 +692,26 @@ public class VirtualMachineTests
 
         Assert.That(result.Success, Is.False);
         Assert.That(result.Diagnostics[0].Span.StartLine, Is.EqualTo(5), "应指向 divide 中的 a/b 所在行");
+    }
+
+    [Test]
+    public void UncaughtExceptionKeepsThrowSiteLineAndCallStack()
+    {
+        var (_, _, runtime) = TestHost.RunWithVm("""
+            class C {
+              void Inner() { int[] a = new int[1]; print(a[7]); }
+              void Outer() { Inner(); }
+            }
+            C c = new C();
+            c.Outer();
+            """);
+
+        Assert.That(runtime.Success, Is.False);
+        var error = runtime.Diagnostics.First(d => d.Severity == DiagnosticSeverity.Error);
+        Assert.That(error.Span.StartLine, Is.EqualTo(2), "异常应在 Inner 的第 2 行触发");
+
+        var stackInfo = runtime.Diagnostics.Single(d => d.Severity == DiagnosticSeverity.Info);
+        Assert.That(stackInfo.Message, Does.Contain("Inner:2").And.Contain("Outer:3").And.Contain("<main>:6"));
     }
 
     [Test]

@@ -156,29 +156,59 @@ public sealed partial class VirtualMachine
             // ---------------------------------------------------------------- 字段 ----------------------------------------------------------------
             case OpCode.LdFld:
                 {
+                    var offset = HeapLayout.HeaderSlots + (instruction.Operand & 0xFFFF);
+                    var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
                     var receiver = PopRef();
                     CheckNonNull(receiver);
-                    PushSlot(_memory.Heap.GetSlot(receiver, HeapLayout.HeaderSlots + instruction.Operand));
+                    for (var i = 0; i < width; i++)
+                    {
+                        PushSlot(_memory.Heap.GetSlot(receiver, offset + i));
+                    }
+
                     return;
                 }
 
             case OpCode.StFld:
                 {
-                    // 栈上：receiver 在值之下。
-                    var value = PopSlot();
-                    var receiver = PopRef();
+                    var offset = HeapLayout.HeaderSlots + (instruction.Operand & 0xFFFF);
+                    var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
+                    var valueStart = _sp - width;
+                    var receiver = new ObjectRef(_stack[valueStart - 1]);
                     CheckNonNull(receiver);
-                    _memory.Heap.SetSlot(receiver, HeapLayout.HeaderSlots + instruction.Operand, value);
+                    for (var i = 0; i < width; i++)
+                    {
+                        _memory.Heap.SetSlot(receiver, offset + i, _stack[valueStart + i]);
+                    }
+
+                    _sp = valueStart - 1;
                     return;
                 }
 
             case OpCode.LdSfld:
-                PushSlot(_statics.Get(instruction.Operand));
-                return;
+                {
+                    var slot = instruction.Operand & 0xFFFF;
+                    var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
+                    for (var i = 0; i < width; i++)
+                    {
+                        PushSlot(_statics.Get(slot + i));
+                    }
+
+                    return;
+                }
 
             case OpCode.StSfld:
-                _statics.Set(instruction.Operand, PopSlot());
-                return;
+                {
+                    var slot = instruction.Operand & 0xFFFF;
+                    var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
+                    var valueStart = _sp - width;
+                    for (var i = 0; i < width; i++)
+                    {
+                        _statics.Set(slot + i, _stack[valueStart + i]);
+                    }
+
+                    _sp = valueStart;
+                    return;
+                }
 
             // ---------------------------------------------------------------- 栈 ----------------------------------------------------------------
             case OpCode.Dup:
@@ -221,10 +251,10 @@ public sealed partial class VirtualMachine
                         throw new VmRuntimeException(RuntimeExceptionKind.IndexOutOfRange, "数组长度不能为负数：" + length + "。");
                     }
 
-                    // 操作数：低 8 位 = 元素槽数（float 为 2），高位 = 数组类型索引。
-                    // 数组类型写入对象头后，GC 可按该类型布局精确扫描引用元素。
-                    var slots = Math.Max(1, instruction.Operand & 0xFF);
-                    var arrayTypeIndex = instruction.Operand >> 8;
+                    // 元素槽宽和引用布局取自操作数指定的数组类型。
+                    var arrayTypeIndex = instruction.Operand;
+                    var arrayType = TypeAt(arrayTypeIndex);
+                    var slots = Math.Max(1, arrayType.ElementSlotCount);
                     var dataSlots = (long)length * slots;
                     var objectSlots = HeapLayout.HeaderSlots + dataSlots;
                     var heap = _memory.Heap;
@@ -1110,6 +1140,14 @@ public sealed partial class VirtualMachine
                 resultSlots = 1;
                 break;
 
+            case MiniCLR.Core.Semantics.IntrinsicKind.StringEquals:
+                result = string.Equals(
+                    arg0Ref.IsNull ? null : _memory.GetString(arg0Ref),
+                    arg1Ref.IsNull ? null : _memory.GetString(arg1Ref),
+                    StringComparison.Ordinal);
+                resultSlots = 1;
+                break;
+
             case MiniCLR.Core.Semantics.IntrinsicKind.StringIsNullOrEmpty:
                 result = string.IsNullOrEmpty(arg0Ref.IsNull ? null : _memory.GetString(arg0Ref));
                 resultSlots = 1;
@@ -1288,7 +1326,8 @@ public sealed partial class VirtualMachine
     // ================================================================== 异常处理 ==================================================================
 
     private readonly record struct FinallyContinuation(
-        Frame Frame, ExceptionClause Handler, int? Target, ObjectRef Exception, int ExceptionSourceLine);
+        Frame Frame, ExceptionClause Handler, int? Target, ObjectRef Exception, int ExceptionSourceLine,
+        IReadOnlyList<string>? ExceptionStackTrace = null);
 
     private Stack<FinallyContinuation>? _pendingFinally;
 
@@ -1304,7 +1343,7 @@ public sealed partial class VirtualMachine
         EnterFinally(new FinallyContinuation(frame, handler, target, ObjectRef.Null, 0));
     }
 
-    private void ThrowException(ObjectRef exception, int sourceLine)
+    private void ThrowException(ObjectRef exception, int sourceLine, IReadOnlyList<string>? stackTrace = null)
     {
         while (_callStack.Count > 0)
         {
@@ -1319,9 +1358,11 @@ public sealed partial class VirtualMachine
                 return;
             }
 
+            // 进入 finally 或弹帧前保存原始调用栈。当前帧直接捕获异常时无需快照。
+            stackTrace ??= CaptureExceptionStackTrace();
             if (handler is not null)
             {
-                EnterFinally(new FinallyContinuation(frame, handler, null, exception, sourceLine));
+                EnterFinally(new FinallyContinuation(frame, handler, null, exception, sourceLine, stackTrace));
                 return;
             }
 
@@ -1331,7 +1372,19 @@ public sealed partial class VirtualMachine
         }
 
         _lastInstructionSourceLine = sourceLine;
-        throw new UncaughtExceptionSignal(GetExceptionMessage(exception));
+        throw new UncaughtExceptionSignal(GetExceptionMessage(exception), stackTrace ?? Array.Empty<string>());
+    }
+
+    private string[] CaptureExceptionStackTrace()
+    {
+        var frames = new string[_callStack.Count];
+        for (var i = 0; i < frames.Length; i++)
+        {
+            var frame = _callStack[frames.Length - 1 - i];
+            frames[i] = frame.Method.Name + ":" + frame.Line;
+        }
+
+        return frames;
     }
 
     private void EnterFinally(FinallyContinuation continuation)
@@ -1358,7 +1411,7 @@ public sealed partial class VirtualMachine
         }
         else
         {
-            ThrowException(continuation.Exception, continuation.ExceptionSourceLine);
+            ThrowException(continuation.Exception, continuation.ExceptionSourceLine, continuation.ExceptionStackTrace);
         }
     }
 

@@ -5,6 +5,28 @@ namespace MiniCLR.Tests;
 public class RegressionTests
 {
     [Test]
+    public void SwitchTransfersRunFinallyBeforeContinuingOrLeavingTheCase()
+    {
+        var output = TestHost.Run("""
+            for (int i = 0; i < 2; i++)
+            {
+                switch (i)
+                {
+                    case 0:
+                        try { continue; }
+                        finally { print("continue;"); }
+                    default:
+                        try { break; }
+                        finally { print("break;"); }
+                }
+                print("after switch");
+            }
+            """);
+
+        Assert.That(output, Is.EqualTo("continue;break;after switch"));
+    }
+
+    [Test]
     public void DerivedClassFieldsDoNotOverlapBaseClassFields()
     {
         var output = TestHost.Run("""

@@ -63,6 +63,9 @@ public sealed record TypeDeclaration : Declaration
     /// <summary>是否为接口。</summary>
     public bool IsInterface { get; init; }
 
+    /// <summary>泛型类型参数名列表（非泛型类型为空）。</summary>
+    public IReadOnlyList<string> TypeParameters { get; init; } = Array.Empty<string>();
+
     /// <summary>基类（仅类；省略时为 <c>object</c>）。</summary>
     public TypeReference? BaseClass { get; init; }
 
@@ -95,7 +98,7 @@ public enum BuiltInType
     Void,
 }
 
-/// <summary>语法层面的类型引用：内建类型或用户定义类型，可选数组后缀 <c>[]</c>。</summary>
+/// <summary>语法层面的类型引用：内建类型或用户定义类型，可带泛型实参与数组后缀 <c>[]</c>。</summary>
 public sealed record TypeReference : AstNode
 {
     /// <summary>内建类型时非空。</summary>
@@ -103,6 +106,9 @@ public sealed record TypeReference : AstNode
 
     /// <summary>用户定义类型名；内建类型时为 <c>null</c>。</summary>
     public string? Name { get; init; }
+
+    /// <summary>泛型实参列表（非泛型类型引用为空）。</summary>
+    public IReadOnlyList<TypeReference> TypeArguments { get; init; } = Array.Empty<TypeReference>();
 
     /// <summary>是否带数组后缀。</summary>
     public bool IsArray { get; init; }
@@ -122,6 +128,11 @@ public sealed record TypeReference : AstNode
                 BuiltInType.Void => "void",
                 _ => Name ?? "?",
             };
+            if (TypeArguments.Count > 0)
+            {
+                baseName += "<" + string.Join(", ", TypeArguments.Select(a => a.DisplayName)) + ">";
+            }
+
             return IsArray ? baseName + "[]" : baseName;
         }
     }
@@ -191,7 +202,7 @@ public sealed record ParameterDeclaration : AstNode
     /// <summary>参数类型。</summary>
     public TypeReference Type { get; init; } = new();
 
-    /// <summary>是否为 params 可变参数（必须是最后一个数组参数）。</summary>
+    /// <summary>是否为 <c>params</c> 可变参数（必须是最后一个参数，类型为数组）。</summary>
     public bool IsParams { get; init; }
 }
 
@@ -245,27 +256,27 @@ public sealed record IfStatement : Statement
     public Statement? Else { get; init; }
 }
 
-/// <summary>switch 的一个 case 分支：<c>case 常量: 语句...</c>。</summary>
-public sealed record SwitchCase
-{
-    /// <summary>case 标签常量表达式（default 为 null）。</summary>
-    public Expression? Label { get; init; }
-
-    /// <summary>是否为 default 分支。</summary>
-    public bool IsDefault { get; init; }
-
-    /// <summary>分支内语句。</summary>
-    public IReadOnlyList<Statement> Statements { get; init; } = Array.Empty<Statement>();
-}
-
-/// <summary>switch 语句：判别式与若干 case / default 分支。</summary>
+/// <summary>switch 语句：<c>switch (value) { case 1: ... default: ... }</c>。</summary>
 public sealed record SwitchStatement : Statement
 {
-    /// <summary>判别式（与 case 标签比较）。</summary>
+    /// <summary>被选择的值（int / char / bool / string）。</summary>
     public Expression Value { get; init; } = new NullLiteralExpression();
 
-    /// <summary>所有 case / default 分支。</summary>
-    public IReadOnlyList<SwitchCase> Cases { get; init; } = Array.Empty<SwitchCase>();
+    /// <summary>分支列表（按书写顺序）。</summary>
+    public IReadOnlyList<SwitchSection> Sections { get; init; } = Array.Empty<SwitchSection>();
+}
+
+/// <summary>switch 的一个分支：若干 case 标签或一个 default 标签，加上语句列表。</summary>
+public sealed record SwitchSection : AstNode
+{
+    /// <summary>case 标签表达式列表（默认分支为空）。</summary>
+    public IReadOnlyList<Expression> Labels { get; init; } = Array.Empty<Expression>();
+
+    /// <summary>是否为 <c>default:</c> 分支。</summary>
+    public bool IsDefault { get; init; }
+
+    /// <summary>分支语句（为空表示与下一个分支共用标签）。</summary>
+    public IReadOnlyList<Statement> Statements { get; init; } = Array.Empty<Statement>();
 }
 
 /// <summary>while 循环。</summary>

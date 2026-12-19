@@ -239,7 +239,7 @@ public class GarbageCollectorTests
 
         Assert.That(result.Success, Is.True, result.ErrorMessage);
         Assert.That(output.ToString(), Is.EqualTo("77"));
-        Assert.That(result.CollectionCount, Is.GreaterThan(3), "此用例应触发多轮回收");
+        Assert.That(result.CollectionCount, Is.GreaterThanOrEqualTo(5), "此用例应触发多轮回收");
     }
 
     /// <summary>
@@ -406,6 +406,79 @@ public class GarbageCollectorTests
         roots.Handles.Add(survivor.Index);
         Assert.That(new MarkSweepCollector(memory).Collect(roots), Is.EqualTo(1));
         Assert.That(memory.GetString(survivor), Is.EqualTo("survivor"));
+    }
+
+    [Test]
+    public void ClearingDeadObjectsDoesNotCorruptUnrelatedLiveObjects()
+    {
+        var memory = new ManagedMemory();
+        var collector = new MarkSweepCollector(memory);
+        var a = memory.NewObject(0, 1);
+        memory.NewObject(0, 1);
+        memory.NewObject(0, 1);
+        var d = memory.NewObject(0, 1);
+        var e = memory.NewObject(0, 1);
+        memory.Heap.SetSlot(d, HeapLayout.HeaderSlots, 42);
+
+        var roots = new TestRoots();
+        roots.Handles.UnionWith(new[] { a.Index, d.Index, e.Index });
+        collector.Collect(roots);
+
+        var f = memory.NewObject(0, 1);
+        memory.Heap.SetSlot(f, HeapLayout.HeaderSlots, 1234);
+        roots.Handles.Remove(d.Index);
+        roots.Handles.Add(f.Index);
+        collector.Collect(roots);
+
+        Assert.That(memory.Heap.GetSlot(f, HeapLayout.HeaderSlots), Is.EqualTo(1234));
+        Assert.That(IsLive(memory, f), Is.True);
+        Assert.That(IsLive(memory, d), Is.False);
+    }
+
+    [Test]
+    public void ArrayTypesRecordElementTypeAndReferenceFlag()
+    {
+        var program = TestHost.Compile("""
+            class Box { public int v; Box(int x) { v = x; } }
+            Box[] boxes = new Box[1];
+            string[] names = new string[1];
+            int[] numbers = new int[1];
+            print(boxes.Length + names.Length + numbers.Length);
+            """);
+        var image = ImageBuilder.Build(program);
+        var boxIndex = image.Types.ToList().FindIndex(t => t.Name == "Box");
+        var boxesType = image.Types.First(t => t.Name == "Box[]");
+        var namesType = image.Types.First(t => t.Name == "string[]");
+        var numbersType = image.Types.First(t => t.Name == "int[]");
+
+        Assert.That(boxesType.IsArray, Is.True);
+        Assert.That(boxesType.ElementTypeIndex, Is.EqualTo(boxIndex));
+        Assert.That(boxesType.ElementsAreReferences, Is.True);
+        Assert.That(namesType.ElementsAreReferences, Is.True);
+        Assert.That(numbersType.ElementsAreReferences, Is.False);
+    }
+
+    [Test]
+    public void ObjectsReferencedOnlyByArraysSurviveCollection()
+    {
+        var output = new StringWriter();
+        var result = RunWithGcThreshold("""
+            class Box { public int v; Box(int x) { v = x; } }
+            Box[] boxes = new Box[2];
+            boxes[0] = new Box(11);
+            boxes[1] = new Box(22);
+            string[] names = new string[1];
+            string prefix = "n";
+            names[0] = prefix + 7;
+            int i = 0;
+            while (i < 300) { Box[] garbage = new Box[2]; i++; }
+            print(boxes[0].v + boxes[1].v);
+            print(names[0]);
+            """, gcThreshold: 96, output);
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("33n7"));
+        Assert.That(result.CollectionCount, Is.GreaterThan(0));
     }
 
     private static bool IsLive(ManagedMemory memory, ObjectRef reference) =>
