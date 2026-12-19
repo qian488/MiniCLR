@@ -105,6 +105,8 @@ public enum OpCode : byte
 
     /// <summary>存入数组元素（栈上为数组、下标、值）。</summary>
     StElem = 93,
+    LdElemField = 94,
+    StElemField = 95,
 
     // ------------------------------------------------------------------ 对象 ------------------------------------------------------------------
     /// <summary>创建对象（操作数为类信息索引），对象所有数据槽初始化为 0/null。</summary>
@@ -291,6 +293,21 @@ public enum OpCode : byte
 
     /// <summary>跳转到相对目标，依次执行退出区间的 finally 处理块。</summary>
     Leave = 80,
+
+    /// <summary>创建委托：低 16 位方法索引，高 16 位委托类型索引。</summary>
+    NewDelegate = 81,
+
+    /// <summary>调用委托：操作数为显式实参槽数。</summary>
+    InvokeDelegate = 82,
+
+    /// <summary>组合两个同签名委托。</summary>
+    CombineDelegate = 83,
+
+    /// <summary>从委托调用列表移除最后一个匹配目标。</summary>
+    RemoveDelegate = 84,
+
+    /// <summary>执行指定的结构体构造函数并把内联值压入栈。</summary>
+    NewValue = 85,
 }
 
 /// <summary>值种类（打印与类型识别）。</summary>

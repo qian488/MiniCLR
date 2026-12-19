@@ -25,12 +25,55 @@ internal static class ConstructorSynthesizer
         var methods = new Dictionary<string, MethodSymbol>(info.Methods, StringComparer.Ordinal);
 
         SynthesizeAccessors(info, methods);
-        SynthesizeInstanceInitializer(info, methods);
         SynthesizeStaticInitializer(info, methods);
-        SynthesizeBaseConstructor(info, methods);
-        SynthesizeDefaultConstructor(info, methods);
+        if (!info.IsStruct)
+        {
+            SynthesizeInstanceInitializer(info, methods);
+            SynthesizeBaseConstructor(info, methods);
+            SynthesizeDefaultConstructor(info, methods);
+            InitializeUserConstructors(info, methods);
+        }
 
         info.Methods = methods;
+    }
+
+    private static void InitializeUserConstructors(ClassInfo info, Dictionary<string, MethodSymbol> methods)
+    {
+        foreach (var ctor in methods.Values.Where(method => method.IsConstructor && method.IsUserCode && method.Body is not null))
+        {
+            var body = ctor.Body!;
+            if (body.Statements.FirstOrDefault() is ExpressionStatement { Expression: CallExpression { Callee: ThisConstructorCallExpression } })
+            {
+                continue;
+            }
+
+            var statements = body.Statements.ToList();
+            var hasExplicitBase = statements.FirstOrDefault() is ExpressionStatement { Expression: CallExpression { Callee: BaseConstructorCallExpression } };
+            if (!hasExplicitBase && info.BaseType?.FindConstructors().Any(baseCtor => baseCtor.Parameters.Count == 0 || baseCtor.ParamsParameter is not null && baseCtor.Parameters.Count == 1) == true)
+            {
+                statements.Insert(0, new ExpressionStatement
+                {
+                    Expression = new CallExpression { Callee = new BaseConstructorCallExpression { Span = ctor.Span }, Span = ctor.Span },
+                    Span = ctor.Span,
+                });
+                hasExplicitBase = true;
+            }
+
+            if (info.InstanceInitializer is not null)
+            {
+                statements.Insert(hasExplicitBase ? 1 : 0, new ExpressionStatement
+                {
+                    Expression = new CallExpression
+                    {
+                        Callee = new IdentifierExpression { Name = MethodSymbol.InstanceInitializerName, Span = ctor.Span },
+                        Span = ctor.Span,
+                    },
+                    Span = ctor.Span,
+                });
+            }
+
+            ctor.Body = body with { Statements = statements };
+        }
     }
 
     /// <summary>
@@ -48,7 +91,10 @@ internal static class ConstructorSynthesizer
         var span = info.Span;
         foreach (var field in info.StaticFields)
         {
-            if (field.Declaration?.Initializer is not { } initializer)
+            var initializer = field.IsAutoPropertyBacking
+                ? info.Properties.FirstOrDefault(property => ReferenceEquals(property.BackingField, field))?.Declaration?.Initializer
+                : field.Declaration?.Initializer;
+            if (initializer is null)
             {
                 continue;
             }
@@ -57,17 +103,12 @@ internal static class ConstructorSynthesizer
             {
                 Expression = new AssignmentExpression
                 {
-                    Target = new MemberAccessExpression
-                    {
-                        Target = new IdentifierExpression { Name = info.Name, Span = span },
-                        Member = field.Name,
-                        Span = span,
-                    },
+                    Target = new IdentifierExpression { Name = field.Name, Span = initializer.Span },
                     Operator = AssignmentOperator.Assign,
                     Value = initializer,
-                    Span = span,
+                    Span = initializer.Span,
                 },
-                Span = span,
+                Span = initializer.Span,
             });
         }
 
@@ -144,12 +185,14 @@ internal static class ConstructorSynthesizer
     {
         var backing = property.BackingField!;
         var span = property.Span;
-        var fieldAccess = new MemberAccessExpression
-        {
-            Target = new ThisExpression { Span = span },
-            Member = backing.Name,
-            Span = span,
-        };
+        Expression fieldAccess = property.IsStatic
+            ? new IdentifierExpression { Name = backing.Name, Span = span }
+            : new MemberAccessExpression
+            {
+                Target = new ThisExpression { Span = span },
+                Member = backing.Name,
+                Span = span,
+            };
 
         Statement statement = isSetter
             ? new ExpressionStatement
@@ -232,7 +275,7 @@ internal static class ConstructorSynthesizer
             return;
         }
 
-        var baseCtor = baseType.Constructor ?? BuiltInLibrary.FindBaseConstructor(baseType);
+        var baseCtor = baseType.FindConstructors().OrderBy(ctor => ctor.Parameters.Count).FirstOrDefault() ?? baseType.Constructor ?? BuiltInLibrary.FindBaseConstructor(baseType);
         if (baseCtor is null)
         {
             return;
@@ -270,12 +313,12 @@ internal static class ConstructorSynthesizer
             Span = span,
         };
         info.BaseConstructor = method;
-        methods[method.Name] = method;
+        methods[method.SignatureKey] = method;
     }
 
     private static void SynthesizeDefaultConstructor(ClassInfo info, Dictionary<string, MethodSymbol> methods)
     {
-        if (methods.ContainsKey(MethodSymbol.ConstructorName))
+        if (methods.Values.Any(method => method.IsConstructor))
         {
             return;
         }
@@ -284,7 +327,7 @@ internal static class ConstructorSynthesizer
         var statements = new List<Statement>();
 
         // 默认构造函数：无参时先调用基类构造函数（若有），再执行本类实例初始化器。
-        if (info.BaseConstructor is { } baseCtor && baseCtor.Parameters.Count == 0)
+        if (info.BaseConstructor is { } baseCtor && (baseCtor.Parameters.Count == 0 || baseCtor.ParamsParameter is not null && baseCtor.Parameters.Count == 1))
         {
             statements.Add(new ExpressionStatement
             {
@@ -321,6 +364,6 @@ internal static class ConstructorSynthesizer
             Span = span,
         };
         info.Constructor = method;
-        methods[method.Name] = method;
+        methods[method.SignatureKey] = method;
     }
 }

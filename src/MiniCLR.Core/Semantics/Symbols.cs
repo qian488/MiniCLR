@@ -42,8 +42,24 @@ public sealed class MethodSymbol
     /// <summary>参数列表（不含隐式的 this）。</summary>
     public IReadOnlyList<ParameterSymbol> Parameters { get; internal set; } = Array.Empty<ParameterSymbol>();
 
+    /// <summary>方法级泛型参数名。非泛型方法为空。</summary>
+    public IReadOnlyList<string> GenericTypeParameters { get; internal set; } = Array.Empty<string>();
+
+    /// <summary>方法泛型参数绑定，模板中为占位类型，实例中为具体类型。</summary>
+    public IReadOnlyDictionary<string, TypeSymbol> GenericBindings { get; internal set; } =
+        new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
+
+    public bool IsGenericDefinition => GenericTypeParameters.Count > 0;
+
+    public IReadOnlyList<GenericConstraint> GenericConstraints { get; internal set; } = Array.Empty<GenericConstraint>();
+
+    internal MethodDeclaration? GenericDeclaration { get; init; }
+
     /// <summary>是否为静态方法。</summary>
     public bool IsStatic { get; }
+
+    /// <summary>实例接收者的槽宽，结构体接收者内联保存。</summary>
+    public int ReceiverSlotCount => IsStatic ? 0 : DeclaringType.IsStruct ? DeclaringType.Type.SlotCount : 1;
 
     /// <summary>是否为构造函数。</summary>
     public bool IsConstructor => Name == ConstructorName;
@@ -98,6 +114,9 @@ public sealed class MethodSymbol
 
     /// <summary>参数个数。</summary>
     public int ParameterCount => Parameters.Count;
+
+    /// <summary>用于同一类型内区分重载的方法签名键。</summary>
+    public string SignatureKey => Name + "/" + string.Join(",", Parameters.Select(parameter => parameter.Type.Name));
 
     /// <summary>params 参数（最后一个参数且带 params 修饰符）；没有时为 <c>null</c>。</summary>
     public ParameterSymbol? ParamsParameter =>
@@ -283,6 +302,11 @@ public sealed class InterfaceMethodSymbol
 /// <summary>类型的种类。</summary>
 public enum ClassKind
 {
+    Struct,
+    /// <summary>以 int 表示的枚举。</summary>
+    Enum,
+
+    Delegate,
     /// <summary>用户定义或运行时提供的类。</summary>
     Class,
 
@@ -317,6 +341,13 @@ public sealed class ClassInfo
 
     /// <summary>是否为接口。</summary>
     public bool IsInterface => Kind == ClassKind.Interface;
+    public bool IsEnum => Kind == ClassKind.Enum;
+    public bool IsStruct => Kind == ClassKind.Struct;
+    public IReadOnlyList<int> ValueReferenceSlots { get; internal set; } = Array.Empty<int>();
+    public bool IsDelegate => Kind == ClassKind.Delegate;
+
+    public MethodSymbol? DelegateSignature { get; internal set; }
+    public IReadOnlyDictionary<string, int> EnumValues { get; internal set; } = new Dictionary<string, int>(StringComparer.Ordinal);
 
     /// <summary>基类；<c>object</c> 为 <c>null</c>。</summary>
     public ClassInfo? BaseType { get; internal set; }
@@ -409,7 +440,31 @@ public sealed class ClassInfo
 
     /// <summary>查找本类型声明的方法（不查基类）。</summary>
     public MethodSymbol? FindDeclaredMethod(string name) =>
-        Methods.TryGetValue(name, out var method) ? method : null;
+        Methods.Values.FirstOrDefault(method => method.Name == name);
+
+    /// <summary>取得本类型声明的全部同名方法。</summary>
+    public IEnumerable<MethodSymbol> FindDeclaredMethods(string name) =>
+        Methods.Values.Where(method => method.Name == name);
+
+    /// <summary>取得本类型声明的全部构造函数。</summary>
+    public IEnumerable<MethodSymbol> FindConstructors() =>
+        Methods.Values.Where(method => method.IsConstructor);
+
+    /// <summary>按名称枚举继承层次中的全部候选方法。</summary>
+    public IEnumerable<MethodSymbol> FindMethodsInHierarchy(string name)
+    {
+        var seenSignatures = new HashSet<string>(StringComparer.Ordinal);
+        for (var type = this; type is not null; type = type.BaseType)
+        {
+            foreach (var method in type.Methods.Values.Where(method => method.Name == name))
+            {
+                if (seenSignatures.Add(method.SignatureKey))
+                {
+                    yield return method;
+                }
+            }
+        }
+    }
 
     internal InterfaceMethodSymbol? FindInterfaceMethod(string name, int parameterCount)
     {
@@ -439,18 +494,21 @@ public sealed class ClassInfo
         MethodSymbol? paramsCandidate = null;
         for (var type = this; type != null; type = type.BaseType)
         {
-            if (!type.Methods.TryGetValue(name, out var method))
+            var candidates = type.Methods.Values.Where(method => method.Name == name).ToArray();
+            if (candidates.Length == 0)
             {
                 continue;
             }
 
-            if (method.ParameterCount == argumentCount)
+            var method = candidates.FirstOrDefault(candidate => candidate.ParameterCount == argumentCount && candidate.ParamsParameter is null);
+            if (method is not null)
             {
                 return method;
             }
 
-            if (paramsCandidate is null && method.ParamsParameter is not null)
+            if (paramsCandidate is null && candidates.FirstOrDefault(candidate => candidate.ParamsParameter is not null) is { } candidate)
             {
+                method = candidate;
                 var fixedCount = method.ParameterCount - 1;
                 if (argumentCount >= fixedCount)
                 {
@@ -472,7 +530,7 @@ public sealed class ClassInfo
 
         for (var type = this; type != null; type = type.BaseType)
         {
-            if (type.Methods.TryGetValue(name, out var method))
+            if (type.Methods.Values.FirstOrDefault(method => method.Name == name) is { } method)
             {
                 return method;
             }
@@ -506,6 +564,15 @@ public sealed class ClassInfo
                 {
                     return property;
                 }
+            }
+        }
+
+        if (IsInterface)
+        {
+            foreach (var iface in AllInterfaces)
+            {
+                var inherited = iface.Properties.FirstOrDefault(property => property.Name == name);
+                if (inherited is not null) return inherited;
             }
         }
 

@@ -21,11 +21,20 @@ public abstract record AstNode
 /// <summary>一个 MiniCLR 编译单元：类型声明 + 顶层语句。</summary>
 public sealed record ProgramNode : AstNode
 {
+    /// <summary>文件级命名空间导入。</summary>
+    public IReadOnlyList<string> Imports { get; init; } = Array.Empty<string>();
+
     /// <summary>类型声明（类与接口），按书写顺序。</summary>
     public IReadOnlyList<TypeDeclaration> Types { get; init; } = Array.Empty<TypeDeclaration>();
 
     /// <summary>顶层语句（等价于隐式的 main 方法体）。</summary>
     public IReadOnlyList<Statement> TopLevelStatements { get; init; } = Array.Empty<Statement>();
+}
+
+/// <summary>编译单元中由顶层函数合成的宿主类型名称。</summary>
+public static class ProgramTypeNames
+{
+    public const string TopLevelFunctions = "$Program";
 }
 
 /// <summary>成员可见性。</summary>
@@ -60,11 +69,32 @@ public abstract record Declaration : AstNode
 /// <summary>类型声明（类或接口）。</summary>
 public sealed record TypeDeclaration : Declaration
 {
+    /// <summary>声明所在的命名空间，顶层类型为空。</summary>
+    public string? Namespace { get; init; }
+
     /// <summary>是否为接口。</summary>
     public bool IsInterface { get; init; }
 
+    /// <summary>是否为整型枚举。</summary>
+    public bool IsEnum { get; init; }
+
+    /// <summary>是否为值类型结构体。</summary>
+    public bool IsStruct { get; init; }
+
+    /// <summary>委托声明的调用签名。</summary>
+    public MethodDeclaration? DelegateSignature { get; init; }
+
+    /// <summary>委托或接口的变异修饰符，与类型参数名一一对应；没有变异时为空。</summary>
+    public IReadOnlyList<TypeParameterVariance> TypeParameterVariances { get; init; } = Array.Empty<TypeParameterVariance>();
+
+    public bool IsDelegate => DelegateSignature is not null;
+
+    public IReadOnlyList<EnumMemberDeclaration> EnumMembers { get; init; } = Array.Empty<EnumMemberDeclaration>();
+
     /// <summary>泛型类型参数名列表（非泛型类型为空）。</summary>
     public IReadOnlyList<string> TypeParameters { get; init; } = Array.Empty<string>();
+
+    public IReadOnlyList<GenericConstraint> TypeConstraints { get; init; } = Array.Empty<GenericConstraint>();
 
     /// <summary>基类（仅类；省略时为 <c>object</c>）。</summary>
     public TypeReference? BaseClass { get; init; }
@@ -74,6 +104,20 @@ public sealed record TypeDeclaration : Declaration
 
     /// <summary>字段 / 属性 / 方法声明，保持书写顺序。</summary>
     public IReadOnlyList<MemberDeclaration> Members { get; init; } = Array.Empty<MemberDeclaration>();
+}
+
+/// <summary>泛型类型参数的变异方向。</summary>
+public enum TypeParameterVariance
+{
+    Invariant = 0,
+    Covariant = 1,
+    Contravariant = -1,
+}
+
+/// <summary>枚举成员及其可选常量值。</summary>
+public sealed record EnumMemberDeclaration : Declaration
+{
+    public Expression? Value { get; init; }
 }
 
 /// <summary>内建类型。</summary>
@@ -183,6 +227,10 @@ public sealed record PropertyDeclaration : MemberDeclaration
 /// <summary>方法声明。</summary>
 public sealed record MethodDeclaration : MemberDeclaration
 {
+    /// <summary>方法级类型参数，例如 <c>Map&lt;T&gt;(...)</c>。</summary>
+    public IReadOnlyList<string> TypeParameters { get; init; } = Array.Empty<string>();
+
+    public IReadOnlyList<GenericConstraint> TypeConstraints { get; init; } = Array.Empty<GenericConstraint>();
     /// <summary>返回类型。</summary>
     public TypeReference ReturnType { get; init; } = new();
 
@@ -191,6 +239,15 @@ public sealed record MethodDeclaration : MemberDeclaration
 
     /// <summary>方法体；接口方法为 <c>null</c>。</summary>
     public BlockStatement? Body { get; init; }
+}
+
+public enum GenericConstraintKind { ReferenceType, ValueType, BaseType, Constructor }
+
+public sealed record GenericConstraint : AstNode
+{
+    public required string ParameterName { get; init; }
+    public required GenericConstraintKind Kind { get; init; }
+    public TypeReference? RequiredType { get; init; }
 }
 
 /// <summary>参数声明。</summary>
@@ -421,6 +478,9 @@ public sealed record BaseExpression : Expression;
 /// <summary>基类构造调用 <c>base(...)</c>，只能作为构造函数的第一条语句出现。</summary>
 public sealed record BaseConstructorCallExpression : Expression;
 
+/// <summary>构造函数初始化器中的 <c>this(...)</c> 调用。</summary>
+public sealed record ThisConstructorCallExpression : Expression;
+
 /// <summary>二元运算符。</summary>
 public enum BinaryOperator
 {
@@ -602,6 +662,9 @@ public sealed record CallExpression : Expression
 
     /// <summary>实参列表。</summary>
     public IReadOnlyList<Expression> Arguments { get; init; } = Array.Empty<Expression>();
+
+    /// <summary>显式类型实参，例如 <c>Map&lt;int&gt;(value)</c>。</summary>
+    public IReadOnlyList<TypeReference> TypeArguments { get; init; } = Array.Empty<TypeReference>();
 }
 
 /// <summary>索引访问：<c>arr[i]</c>，或字符串 <c>s[i]</c>（得到 char）。</summary>
@@ -663,10 +726,7 @@ public sealed record IsExpression : Expression
     public TypeReference TargetType { get; init; } = new();
 }
 
-/// <summary>
-/// 三元条件表达式。MiniCLR 不提供三元运算符：解析器会为它报告 "不支持" 诊断，编译随即失败；
-/// 保留该节点只是为了错误恢复时可以继续解析后续内容，从而一次性报告更多问题。
-/// </summary>
+/// <summary>三元条件表达式 <c>condition ? whenTrue : whenFalse</c>。</summary>
 public sealed record ConditionalExpression : Expression
 {
     /// <summary>条件。</summary>
@@ -677,4 +737,26 @@ public sealed record ConditionalExpression : Expression
 
     /// <summary>条件不成立时的值。</summary>
     public Expression WhenFalse { get; init; } = new NullLiteralExpression();
+}
+
+/// <summary>插值字符串，例如 <c>$"Hello {name}!"</c>。</summary>
+public sealed record InterpolatedStringExpression : Expression
+{
+    /// <summary>按源码顺序排列的文字片段与嵌入表达式。</summary>
+    public IReadOnlyList<Expression> Parts { get; init; } = Array.Empty<Expression>();
+}
+
+/// <summary>Lambda 参数，可显式指定类型或由委托签名推断。</summary>
+public sealed record LambdaParameter : AstNode
+{
+    public string Name { get; init; } = string.Empty;
+    public TypeReference? Type { get; init; }
+}
+
+/// <summary>Lambda 表达式。</summary>
+public sealed record LambdaExpression : Expression
+{
+    public IReadOnlyList<LambdaParameter> Parameters { get; init; } = Array.Empty<LambdaParameter>();
+    public Expression? ExpressionBody { get; init; }
+    public BlockStatement? BlockBody { get; init; }
 }

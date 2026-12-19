@@ -21,21 +21,28 @@ public sealed partial class VirtualMachine : IGcRoots
     private readonly MarkSweepCollector _gc;
     private readonly CallStack _callStack = new();
     private readonly StaticStorage _statics;
-    private readonly int[] _staticInitializers;
+    private readonly int[] _staticFieldOwners;
+    private readonly int[] _staticInitializerMethods;
+    private readonly InitializationState[] _initializationStates;
+    private readonly InitializationFailure?[] _initializationFailures;
+    private readonly bool[] _staticSlotReferences;
 
     private int[] _stack;
+    private bool[] _stackReferences;
     private int _sp;
     private int _peakSp;
     private long _instructionCount;
-    private int _nextStaticInitializer;
+    private long _jitCalls;
     private bool _entryPending;
     private ExecutionResult? _startupFailure;
+    private ExecutionResult? _lastFailure;
 
     /// <summary>
     /// 最近一条带有源码行号的已取出指令。运行时异常可能弹出调用栈，
     /// 因此在取指时保留行号，供构造诊断时使用。
     /// </summary>
     private int _lastInstructionSourceLine;
+    private int _lastInstructionSourceColumn;
 
     /// <summary>
     /// 调试钩子：每条指令执行前回调；返回 true 表示请求暂停（解释循环立即返回）。
@@ -58,7 +65,7 @@ public sealed partial class VirtualMachine : IGcRoots
     /// <summary>当前帧的槽位地址。</summary>
     public int CurrentSlotAddress(int slot) => Top is { } frame ? SlotAddress(frame, slot) : -1;
 
-    /// <summary>构造函数执行完毕后需要把接收者（对象引用）留在栈上的帧。</summary>
+    /// <summary>构造函数执行完毕后需要把接收者留在栈上的帧。</summary>
     private readonly HashSet<Frame> _framesProducingObject = new();
 
     /// <summary>创建虚拟机。</summary>
@@ -71,10 +78,35 @@ public sealed partial class VirtualMachine : IGcRoots
         _gc = new MarkSweepCollector(_memory, _options.GcThresholdSlots);
         _statics = new StaticStorage();
         _statics.EnsureCapacity(image.StaticSlotCount);
-        _staticInitializers = image.StaticInitializers.Values.Distinct().Order().ToArray();
-        _stack = new int[Math.Min(256, _options.MaxStackSlots)];
-        foreach (var type in image.Types)
+        _staticFieldOwners = new int[image.StaticSlotCount];
+        _staticSlotReferences = new bool[image.StaticSlotCount];
+        foreach (var slot in image.StaticReferenceSlots)
         {
+            if ((uint)slot < (uint)_staticSlotReferences.Length)
+            {
+                _staticSlotReferences[slot] = true;
+            }
+        }
+        Array.Fill(_staticFieldOwners, -1);
+        _staticInitializerMethods = new int[image.Types.Count];
+        Array.Fill(_staticInitializerMethods, -1);
+        _initializationStates = new InitializationState[image.Types.Count];
+        _initializationFailures = new InitializationFailure?[image.Types.Count];
+        _stack = new int[Math.Min(256, _options.MaxStackSlots)];
+        _stackReferences = new bool[_stack.Length];
+        for (var typeIndex = 0; typeIndex < image.Types.Count; typeIndex++)
+        {
+            var type = image.Types[typeIndex];
+            if (type.StaticSlotCount > 0)
+            {
+                Array.Fill(_staticFieldOwners, typeIndex, type.StaticBase, type.StaticSlotCount);
+            }
+
+            if (image.StaticInitializers.TryGetValue(type.Name, out var initializer))
+            {
+                _staticInitializerMethods[typeIndex] = initializer;
+            }
+
             _memory.Layouts.Add(new TypeLayout
             {
                 Name = type.Name,
@@ -82,6 +114,7 @@ public sealed partial class VirtualMachine : IGcRoots
                 ReferenceSlots = type.ReferenceSlots,
                 ArrayElementSlotCount = type.IsArray ? Math.Max(1, type.ElementSlotCount) : 0,
                 ArrayElementIsReference = type.IsArray && type.ElementsAreReferences,
+                ArrayElementReferenceSlots = type.ElementReferenceSlots,
             });
         }
     }
@@ -125,20 +158,28 @@ public sealed partial class VirtualMachine : IGcRoots
 
         var newCapacity = (int)Math.Min(_options.MaxStackSlots, Math.Max((long)_stack.Length * 2, _sp + needed));
         Array.Resize(ref _stack, newCapacity);
+        Array.Resize(ref _stackReferences, newCapacity);
     }
 
-    private void PushSlot(int value)
+    private void PushSlot(int value, bool isReference = false)
     {
         if (_sp + 1 > _stack.Length)
         {
             EnsureStack(1);
         }
 
+        _stackReferences[_sp] = isReference;
         _stack[_sp++] = value;
         UpdatePeakStackDepth();
     }
 
     private int PopSlot() => _stack[--_sp];
+
+    private void CopySlot(int source, int destination)
+    {
+        _stack[destination] = _stack[source];
+        _stackReferences[destination] = _stackReferences[source];
+    }
 
     private void PushLong(long value)
     {
@@ -147,7 +188,9 @@ public sealed partial class VirtualMachine : IGcRoots
             EnsureStack(2);
         }
 
+        _stackReferences[_sp] = false;
         _stack[_sp++] = (int)(value & 0xFFFFFFFF);
+        _stackReferences[_sp] = false;
         _stack[_sp++] = (int)(value >> 32);
         UpdatePeakStackDepth();
     }
@@ -171,7 +214,7 @@ public sealed partial class VirtualMachine : IGcRoots
 
     private double PopDouble() => BitConverter.Int64BitsToDouble(PopLong());
 
-    private void PushRef(ObjectRef reference) => PushSlot(reference.Index);
+    private void PushRef(ObjectRef reference) => PushSlot(reference.Index, isReference: true);
 
     private ObjectRef PopRef() => new(_stack[--_sp]);
 
@@ -194,6 +237,11 @@ public sealed partial class VirtualMachine : IGcRoots
         }
 
         var type = TypeAt(derived);
+        if (Array.BinarySearch(type.VariantTargets, target) >= 0)
+        {
+            return true;
+        }
+
         if (type.IsArray)
         {
             var targetType = TypeAt(target);
@@ -209,7 +257,7 @@ public sealed partial class VirtualMachine : IGcRoots
 
             foreach (var iface in TypeAt(current).InterfaceIndices)
             {
-                if (iface == target)
+                if (iface == target || Array.BinarySearch(TypeAt(iface).VariantTargets, target) >= 0)
                 {
                     return true;
                 }
@@ -279,28 +327,62 @@ public sealed partial class VirtualMachine : IGcRoots
     /// <inheritdoc />
     public IEnumerable<int> EnumerateRoots()
     {
-        // 求值栈：从帧 0 的槽位底部一直到栈顶，覆盖所有活着的局部变量。
-        // 关键：局部变量位于 _sp 之下时自然被覆盖，但「当前帧局部区」可能与 _sp 之上重叠
-        // （_sp 只到局部区末尾），因此额外扫描每帧的完整槽位区间，避免漏掉存活对象。
-        var limit = _sp;
-
-        foreach (var frame in _callStack.Frames)
+        // 帧中的参数、this、局部变量和编译器临时槽使用精确引用位图。
+        // 求值栈使用随指令移动的引用标记；旧映像使用保守扫描。
+        var frames = _callStack.Frames;
+        for (var frameIndex = 0; frameIndex < frames.Count; frameIndex++)
         {
-            var frameEnd = frame.LocalsBase + frame.Method.LocalSlotCount;
-            if (frameEnd > limit)
+            var frame = frames[frameIndex];
+            if (_image.HasExactReferenceMaps)
             {
-                limit = Math.Min(frameEnd, _stack.Length);
+                foreach (var slot in frame.Method.ReferenceSlots)
+                {
+                    var address = frame.SlotBase + slot;
+                    if ((uint)address < (uint)_sp)
+                    {
+                        yield return _stack[address];
+                    }
+                }
+            }
+            else
+            {
+                var localStart = Math.Clamp(frame.SlotBase, 0, _sp);
+                var localEnd = Math.Clamp(frame.LocalsBase + frame.Method.LocalSlotCount, localStart, _sp);
+                for (var address = localStart; address < localEnd; address++)
+                {
+                    yield return _stack[address];
+                }
+            }
+
+            var evalStart = frame.LocalsBase + frame.Method.LocalSlotCount;
+            var evalEnd = frameIndex + 1 < frames.Count ? frames[frameIndex + 1].StackBase : _sp;
+            evalStart = Math.Clamp(evalStart, 0, _sp);
+            evalEnd = Math.Clamp(evalEnd, evalStart, _sp);
+            for (var address = evalStart; address < evalEnd; address++)
+            {
+                if (!_image.HasExactReferenceMaps || _stackReferences[address])
+                {
+                    yield return _stack[address];
+                }
             }
         }
 
-        for (var i = 0; i < limit; i++)
+        if (_image.HasExactReferenceMaps)
         {
-            yield return _stack[i];
+            foreach (var slot in _image.StaticReferenceSlots)
+            {
+                if ((uint)slot < (uint)_statics.Slots.Length)
+                {
+                    yield return _statics.Slots[slot];
+                }
+            }
         }
-
-        foreach (var value in _statics.Slots)
+        else
         {
-            yield return value;
+            foreach (var value in _statics.Slots)
+            {
+                yield return value;
+            }
         }
 
         if (_pendingFinally is not null)
@@ -311,6 +393,14 @@ public sealed partial class VirtualMachine : IGcRoots
                 {
                     yield return continuation.Exception.Index;
                 }
+            }
+        }
+
+        foreach (var failure in _initializationFailures)
+        {
+            if (failure is { } initializationFailure)
+            {
+                yield return initializationFailure.Exception.Index;
             }
         }
     }
@@ -325,13 +415,21 @@ public sealed partial class VirtualMachine : IGcRoots
             return _startupFailure;
         }
 
-        _entryPending = true;
+        if (_callStack.Count > 0 && _lastFailure is not null)
+        {
+            // 解释器在资源限制或无效字节码处中断时保留现场，避免从半完成的初始化器继续。
+            return _lastFailure;
+        }
+
+        if (_callStack.Count == 0)
+        {
+            _entryPending = true;
+        }
         return Execute();
     }
 
     /// <summary>
-    /// 依次启动静态初始化器和入口，每个初始化器只启动一次。
-    /// 解释器退出后仍保留进度，以便调试暂停时从当前初始化器继续。
+    /// 入栈程序入口方法；类型初始化由首次访问相关指令触发。
     /// </summary>
     private bool TryPushStartupFrame()
     {
@@ -341,13 +439,7 @@ public sealed partial class VirtualMachine : IGcRoots
         }
 
         _lastInstructionSourceLine = 0;
-        if (_nextStaticInitializer < _staticInitializers.Length)
-        {
-            var initializer = _image.Methods[_staticInitializers[_nextStaticInitializer]];
-            PushFrame(initializer, argumentSlots: 0, returnPc: -1, stackBase: _sp, isEntry: false);
-            _nextStaticInitializer++;
-            return true;
-        }
+        _lastInstructionSourceColumn = 0;
 
         var entry = _image.Methods[_image.EntryPointIndex];
         PushFrame(entry, argumentSlots: 0, returnPc: -1, stackBase: 0, isEntry: true);
@@ -355,8 +447,99 @@ public sealed partial class VirtualMachine : IGcRoots
         return true;
     }
 
+    private enum InitializationState : byte
+    {
+        Unstarted,
+        Running,
+        Complete,
+        Failed,
+    }
+
+    private readonly record struct InitializationFailure(
+        ObjectRef Exception, int SourceLine, int SourceColumn, IReadOnlyList<string> StackTrace);
+
+    private bool EnsureInstructionTypeInitialized(Instruction instruction)
+    {
+        var typeIndex = -1;
+        switch (instruction.OpCode)
+        {
+            case OpCode.LdSfld:
+            case OpCode.StSfld:
+                var slot = instruction.Operand & 0xFFFF;
+                if ((uint)slot < (uint)_staticFieldOwners.Length)
+                {
+                    typeIndex = _staticFieldOwners[slot];
+                }
+                break;
+
+            case OpCode.Call:
+                var method = _image.Methods[instruction.Operand];
+                if (method.IsStatic)
+                {
+                    typeIndex = method.OwnerTypeIndex;
+                }
+                break;
+
+            case OpCode.NewObj:
+            case OpCode.NewValue:
+                typeIndex = _image.Methods[instruction.Operand].OwnerTypeIndex;
+                break;
+
+            case OpCode.InvokeDelegate:
+                var reference = new ObjectRef(_stack[_sp - instruction.Operand - 1]);
+                if (_memory.Heap.HasFlag(reference, HeapLayout.FlagDelegate))
+                {
+                    var next = _memory.Heap.HasFlag(reference, HeapLayout.FlagDelegateMulticast)
+                        ? GetMulticastInvocation(Top, reference).Targets.Current
+                        : reference;
+                    var target = GetDelegateTarget(next);
+                    if (target.IsStatic)
+                    {
+                        typeIndex = target.OwnerTypeIndex;
+                    }
+                }
+                break;
+        }
+
+        return typeIndex < 0 || EnsureTypeInitialized(typeIndex);
+    }
+
+    private bool EnsureTypeInitialized(int typeIndex)
+    {
+        switch (_initializationStates[typeIndex])
+        {
+            case InitializationState.Complete:
+            case InitializationState.Running:
+                return true;
+
+            case InitializationState.Failed:
+                var failure = _initializationFailures[typeIndex]!.Value;
+                ThrowException(failure.Exception, failure.SourceLine, failure.SourceColumn, failure.StackTrace);
+                return false;
+        }
+
+        var parentIndex = TypeAt(typeIndex).BaseTypeIndex;
+        if (parentIndex >= 0 && !EnsureTypeInitialized(parentIndex))
+        {
+            return false;
+        }
+
+        var initializerIndex = _staticInitializerMethods[typeIndex];
+        if (initializerIndex < 0)
+        {
+            _initializationStates[typeIndex] = InitializationState.Complete;
+            return true;
+        }
+
+        var initializer = _image.Methods[initializerIndex];
+        PushFrame(initializer, argumentSlots: 0, returnPc: Top.Pc, stackBase: _sp, isEntry: false);
+        Top.InitializingTypeIndex = typeIndex;
+        _initializationStates[typeIndex] = InitializationState.Running;
+        return false;
+    }
+
     /// <summary>从当前暂停位置继续执行（调试器使用；不再压入入口帧）。</summary>
-    public ExecutionResult Resume() => _startupFailure ?? Execute();
+    public ExecutionResult Resume() => _startupFailure ?? _lastFailure ?? Execute();
 
     private ExecutionResult Execute()
     {
@@ -409,6 +592,7 @@ public sealed partial class VirtualMachine : IGcRoots
             Success = success,
             Diagnostics = diagnostics,
             InstructionsExecuted = _instructionCount,
+            JitCalls = _jitCalls,
             ElapsedMilliseconds = stopwatch.ElapsedMilliseconds,
             CollectionCount = _memory.Heap.CollectionCount,
             LiveObjects = _memory.Heap.LiveObjectCount,
@@ -420,6 +604,8 @@ public sealed partial class VirtualMachine : IGcRoots
             _entryPending = false;
             _startupFailure = result;
         }
+
+        _lastFailure = success ? null : result;
 
         return result;
     }
@@ -443,7 +629,7 @@ public sealed partial class VirtualMachine : IGcRoots
     /// 异常逐帧弹出后调用栈可能为空，因此不能依赖栈顶帧。
     /// </summary>
     private SourceSpan CurrentLocation() => _lastInstructionSourceLine > 0
-        ? new SourceSpan(0, 1, _lastInstructionSourceLine, 1)
+        ? new SourceSpan(0, 1, _lastInstructionSourceLine, Math.Max(1, _lastInstructionSourceColumn))
         : SourceSpan.None;
 
     /// <summary>调用栈快照（由内向外），用于异常报告与调试器。</summary>
@@ -477,6 +663,7 @@ public sealed partial class VirtualMachine : IGcRoots
         {
             EnsureStack(localSlots);
             Array.Clear(_stack, localsBase, localSlots);
+            Array.Clear(_stackReferences, localsBase, localSlots);
             _sp += localSlots;
             UpdatePeakStackDepth();
         }
@@ -498,17 +685,20 @@ public sealed partial class VirtualMachine : IGcRoots
     private bool ReturnFromFrame(bool hasValue, int returnSlots)
     {
         var frame = _callStack.Pop();
+        if (frame.InitializingTypeIndex >= 0)
+        {
+            _initializationStates[frame.InitializingTypeIndex] = InitializationState.Complete;
+            // 初始化器成功返回后重放触发初始化的原指令。
+            Top.Pc--;
+        }
+
         var resultBase = frame.StackBase;
 
-        // 构造函数帧：接收者（对象引用）在 StackBase 处，返回后要把它作为 NewObj 的结果留在栈上。
+        // 构造帧接收者位于 StackBase，返回时保留接收者的全部槽位。
         var producesObject = _framesProducingObject.Remove(frame);
         if (producesObject)
         {
-            // 构造函数体内可能改动过 StackBase 位置的槽位，因此从 this 读取对象引用。
-            var receiver = _stack[frame.SlotBase];
-            _sp = resultBase;
-            _stack[resultBase] = receiver;
-            _sp = resultBase + 1;
+            _sp = resultBase + frame.Method.InstanceReceiverSlotCount;
             return !frame.IsEntry;
         }
 
@@ -517,12 +707,39 @@ public sealed partial class VirtualMachine : IGcRoots
             var valueStart = _sp - returnSlots;
             for (var i = 0; i < returnSlots; i++)
             {
-                _stack[resultBase + i] = _stack[valueStart + i];
+                CopySlot(valueStart + i, resultBase + i);
             }
         }
 
         _sp = resultBase + (hasValue ? returnSlots : 0);
+        if (_callStack.Count > 0 && Top.PendingDelegateInvocation is { WaitingForTarget: true } invocation)
+        {
+            ResumeMulticastInvocation(Top, invocation);
+        }
+
         return !frame.IsEntry;
+    }
+
+    private void ConstructValue(ExecutableMethod constructor, Frame caller)
+    {
+        if (!constructor.IsValueConstructor)
+        {
+            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "NewValue 要求结构体构造函数。");
+        }
+
+        var receiverWidth = constructor.InstanceReceiverSlotCount;
+        var totalArguments = constructor.AbsoluteArgumentSlots;
+        var parameterWidth = totalArguments - receiverWidth;
+        var start = _sp - parameterWidth;
+        EnsureStack(receiverWidth);
+        Array.Copy(_stack, start, _stack, start + receiverWidth, parameterWidth);
+        Array.Copy(_stackReferences, start, _stackReferences, start + receiverWidth, parameterWidth);
+        Array.Clear(_stack, start, receiverWidth);
+        Array.Clear(_stackReferences, start, receiverWidth);
+        _sp += receiverWidth;
+        UpdatePeakStackDepth();
+        PushFrame(constructor, totalArguments, caller.Pc, start, isEntry: false);
+        _framesProducingObject.Add(Top);
     }
 }
 

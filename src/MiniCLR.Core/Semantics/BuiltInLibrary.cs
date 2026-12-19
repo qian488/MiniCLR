@@ -41,7 +41,7 @@ public static class BuiltInLibrary
                 Span = SourceSpan.None,
                 Intrinsic = kind,
             };
-            exceptionMethodTable[name] = symbol;
+            exceptionMethodTable[symbol.SignatureKey] = symbol;
             compilation.AddMethod("exception." + name + "/" + parameters.Length, symbol);
             return symbol;
         }
@@ -61,7 +61,7 @@ public static class BuiltInLibrary
                 Span = SourceSpan.None,
                 Intrinsic = kind,
             };
-            stringMethodTable[name] = symbol;
+            stringMethodTable[symbol.SignatureKey] = symbol;
             compilation.AddMethod("string." + name + "/" + parameters.Length, symbol);
             return symbol;
         }

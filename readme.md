@@ -83,16 +83,19 @@ print(player.hp);      // 80
 
 除此之外还支持：
 
-- **类型**：`int` `float` `bool` `char` `string` `T[]` 类与接口，以及 `Box<T>` 等类级泛型容器
+- **类型**：`int` `float` `bool` `char` `string`、数组、类、接口、枚举、内联字段布局的结构体和命名委托
 - **控制流**：`if/else`、`switch/case/default`、`while`、`for`、`foreach`、`break`、`continue`
-- **面向对象**：字段、方法、构造函数（含 `: base(...)`）、静态成员、
+- **面向对象**：字段、方法、构造函数（含 `: base(...)` 和 `: this(...)`）、静态成员、
   属性（含自动属性）、继承、`virtual/override` 虚分派、`interface`
 - **异常**：`try/catch/finally`、跨方法异常传播、`throw new exception("...")`、
   内建异常（空引用 / 越界 / 除零 / 栈溢出 / 类型转换 / 断言）
 - **字符串**：拼接、`Length`、`ToUpper`、`Substring`、`IndexOf`、`Contains`、
   `Split` 等 12 个内建方法；`==` 按内容比较
-- **方法**：`params` 可变参数可接收已有数组，或将尾部实参自动打包为数组
-- **垃圾回收**：自动触发标记压缩 GC，整理堆中间的空洞并释放宿主字符串，存活对象的句柄保持稳定
+- **方法**：方法和构造函数重载、泛型方法及接口、泛型约束、顶层函数和 `params` 参数
+- **表达式**：三元条件、字符串插值、命名委托调用与 lambda
+- **组织形式**：嵌套命名空间和文件级 `using` 导入
+- **垃圾回收**：精确引用根扫描和自动标记压缩 GC，存活对象的句柄保持稳定
+- **执行后端**：栈式解释执行，单槽标量静态方法的算术、分支与循环支持 CLR JIT，类型按首次访问惰性初始化
 
 ---
 
@@ -124,7 +127,7 @@ MiniCLR.sln
 | Bytecode | 自定义指令集（见 [docs/bytecode.md](docs/bytecode.md)） |
 | VM | Stack-based VM，指令数组 + 求值栈 + 调用栈 |
 | Runtime | 槽位堆 + 对象头布局 |
-| GC | Mark-Compact（保守扫描根，按类型布局扫描对象） |
+| GC | Mark-Compact（精确扫描编译映像中的根与对象布局） |
 | Debugger | 指令级钩子，断点 / 单步 / 变量检查 |
 
 ---
@@ -144,6 +147,7 @@ miniclr <命令> <文件.mc> [选项]
   --gc <槽数>    堆自动回收阈值
   --max <指令>   指令数上限（防止死循环）
   --stats        运行结束后打印统计
+  --no-jit       禁用标量方法 JIT
 ```
 
 ---
@@ -209,14 +213,9 @@ dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --quic
 
 ---
 
-## 已知限制
+## 实现范围
 
-- 纯解释执行，无 JIT / 寄存器分配
-- GC 在安全点暂停解释执行，并保守扫描栈和静态存储中的候选句柄
-- 静态初始化在程序启动时全部执行（非惰性）
-- 暂无三元运算符、顶层函数、用户方法重载、泛型方法、泛型接口、泛型约束、委托、`struct` 或命名空间
-
-异常处理、GC 和语言子集的边界见 [docs/known-issues.md](docs/known-issues.md)。
+MiniCLR 的语言与 JIT 支持范围，以及 GC 的暂停执行模型，见 [docs/known-issues.md](docs/known-issues.md)。
 
 ---
 

@@ -41,6 +41,22 @@ internal static class ScenarioCatalog
         },
         new Scenario
         {
+            Name = "scalar-method",
+            Description = "标量方法：循环中使用条件分支和整数位运算",
+            Source = """
+                int Sum(int count) {
+                    int sum = 0;
+                    for (int i = 0; i < count; i++) {
+                        sum += (i & 1) == 0 ? i & 7 : i & 15;
+                    }
+                    return sum;
+                }
+                print(Sum(1000000));
+                """,
+            ExpectedOutput = "5500000",
+        },
+        new Scenario
+        {
             Name = "fib-recursion",
             Description = "递归调用：朴素 Fib(24)，约 15 万次方法调用",
             Source = """

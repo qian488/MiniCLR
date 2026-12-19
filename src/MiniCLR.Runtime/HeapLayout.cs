@@ -37,6 +37,12 @@ public static class HeapLayout
     /// <summary>异常对象。</summary>
     public const int FlagException = 1 << 3;
 
+    /// <summary>委托对象（数据区保存方法索引与目标对象引用）。</summary>
+    public const int FlagDelegate = 1 << 4;
+
+    /// <summary>包含多个调用目标的委托节点。</summary>
+    public const int FlagDelegateMulticast = 1 << 5;
+
     /// <summary>
     /// 显式清除对象时使用的类型槽标记，用于区分待移除对象和类型索引为 0 的对象。
     /// </summary>

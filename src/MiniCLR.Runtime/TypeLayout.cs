@@ -18,6 +18,9 @@ public sealed class TypeLayout
     /// <summary>数组元素是否为引用。</summary>
     public bool ArrayElementIsReference { get; init; }
 
+    /// <summary>数组每个元素中包含引用的槽位偏移。</summary>
+    public int[] ArrayElementReferenceSlots { get; init; } = Array.Empty<int>();
+
     /// <summary>是否是数组类型。</summary>
     public bool IsArray => ArrayElementSlotCount > 0;
 }

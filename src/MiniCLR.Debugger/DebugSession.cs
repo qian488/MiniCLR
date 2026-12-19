@@ -193,7 +193,7 @@ public sealed class DebugSession
             result.Add(Make("this", method.OwnerTypeName ?? "object", 0));
         }
 
-        var slot = method.IsStatic ? 0 : 1;
+        var slot = method.IsStatic ? 0 : method.InstanceReceiverSlotCount;
         for (var i = 0; i < method.ParameterNames.Length; i++)
         {
             var typeName = i < method.ParameterTypeNames.Length ? method.ParameterTypeNames[i] : "?";

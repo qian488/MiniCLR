@@ -12,7 +12,7 @@ namespace MiniCLR.Benchmarks;
 /// 统计执行指令数、耗时、ns/指令与 M 指令/秒。
 ///
 /// 用法：
-///   dotnet MiniCLR.Benchmarks.dll [--runs N] [--quick] [--warmup N]
+///   dotnet MiniCLR.Benchmarks.dll [--runs N] [--quick] [--warmup N] [--no-jit]
 /// </summary>
 internal static class Program
 {
@@ -24,6 +24,7 @@ internal static class Program
         var runs = DefaultRuns;
         var warmup = DefaultWarmup;
         var showHelp = false;
+        var enableJit = true;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -55,6 +56,10 @@ internal static class Program
                     runs = 1;
                     break;
 
+                case "--no-jit":
+                    enableJit = false;
+                    break;
+
                 case "-h":
                 case "--help":
                     showHelp = true;
@@ -62,7 +67,7 @@ internal static class Program
 
                 default:
                     Console.Error.WriteLine("未知参数：" + args[i]);
-                    Console.Error.WriteLine("用法：MiniCLR.Benchmarks [--runs N] [--quick] [--warmup N] [--help]");
+                    Console.Error.WriteLine("用法：MiniCLR.Benchmarks [--runs N] [--quick] [--warmup N] [--no-jit] [--help]");
                     return 2;
             }
         }
@@ -82,6 +87,7 @@ internal static class Program
         Console.WriteLine(
             "配置：warmup=" + warmup.ToString(CultureInfo.InvariantCulture) +
             "，runs=" + runs.ToString(CultureInfo.InvariantCulture) +
+            "，JIT=" + (enableJit ? "on" : "off") +
             " | 时间：" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
         Console.WriteLine();
 
@@ -90,7 +96,7 @@ internal static class Program
         {
             try
             {
-                results.Add(RunScenario(scenario, warmup, runs));
+                results.Add(RunScenario(scenario, warmup, runs, enableJit));
             }
             catch (Exception ex)
             {
@@ -110,6 +116,7 @@ internal static class Program
         Console.WriteLine("  --runs N     每个场景正式计时 N 次（默认 " + DefaultRuns + "）");
         Console.WriteLine("  --warmup N   每个场景预热 N 次，不计入结果（默认 " + DefaultWarmup + "）");
         Console.WriteLine("  --quick      快速模式：warmup=0、runs=1");
+        Console.WriteLine("  --no-jit     禁用 MiniCLR 标量方法 JIT");
         Console.WriteLine("  --help       显示本帮助");
         Console.WriteLine();
         Console.WriteLine("场景列表：");
@@ -123,7 +130,7 @@ internal static class Program
     private static string PadToWidth(string text, int width) =>
         text + new string(' ', Math.Max(0, width - DisplayWidth(text)));
 
-    private static BenchmarkResult RunScenario(Scenario scenario, int warmup, int runs)
+    private static BenchmarkResult RunScenario(Scenario scenario, int warmup, int runs, bool enableJit)
     {
         var compileResult = Compiler.Compile(scenario.Source, "<benchmark:" + scenario.Name + ">");
         if (compileResult.Value is not { } program)
@@ -136,7 +143,8 @@ internal static class Program
         var options = new VirtualMachineOptions
         {
             Output = TextWriter.Null,
-            MaxInstructions = 1_000_000_000L,
+            MaxInstructions = enableJit ? 0 : 1_000_000_000L,
+            EnableJit = enableJit,
             MaxCallDepth = 512,
             GcThresholdSlots = scenario.GcThresholdSlots ?? 64 * 1024,
         };
@@ -171,6 +179,7 @@ internal static class Program
             Name = scenario.Name,
             Description = scenario.Description,
             Instructions = instructionCount,
+            JitCalls = samples[0].JitCalls,
             AverageMs = averageMs,
             MedianMs = medianMs,
             NanosecondsPerInstruction = medianMs * 1_000_000.0 / instructionCount,
@@ -208,6 +217,7 @@ internal static class Program
         {
             ElapsedMs = stopwatch.Elapsed.TotalMilliseconds,
             Instructions = result.InstructionsExecuted,
+            JitCalls = result.JitCalls,
             Collections = result.CollectionCount,
         };
     }
@@ -239,7 +249,7 @@ internal static class Program
     {
         var headers = new[]
         {
-            "场景", "指令数", "平均耗时 ms", "中位耗时 ms", "ns/指令", "M 指令/秒", "GC 次数",
+            "场景", "指令数", "JIT 调用", "平均耗时 ms", "中位耗时 ms", "ns/指令", "M 指令/秒", "GC 次数",
         };
 
         var rows = new List<string[]>(results.Count + 1) { headers };
@@ -249,6 +259,7 @@ internal static class Program
             {
                 result.Name,
                 result.Instructions.ToString("N0", CultureInfo.InvariantCulture),
+                result.JitCalls.ToString("N0", CultureInfo.InvariantCulture),
                 result.AverageMs.ToString("F2", CultureInfo.InvariantCulture),
                 result.MedianMs.ToString("F2", CultureInfo.InvariantCulture),
                 result.NanosecondsPerInstruction.ToString("F1", CultureInfo.InvariantCulture),
@@ -334,6 +345,8 @@ internal static class Program
 
         public required long Instructions { get; init; }
 
+        public required long JitCalls { get; init; }
+
         public required int Collections { get; init; }
     }
 
@@ -344,6 +357,8 @@ internal static class Program
         public required string Description { get; init; }
 
         public required long Instructions { get; init; }
+
+        public required long JitCalls { get; init; }
 
         public required double AverageMs { get; init; }
 

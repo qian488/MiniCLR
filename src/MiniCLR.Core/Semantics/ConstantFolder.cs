@@ -40,7 +40,7 @@ internal static class ConstantFolder
                 return Literal(-d, TypeSymbol.Float, unary.Span);
 
             case UnaryKind.BitwiseNotInt when operand.Value is int i:
-                return Literal(~i, TypeSymbol.Int, unary.Span);
+                return Literal(~i, unary.Type, unary.Span);
 
             case UnaryKind.LogicalNot when operand.Value is bool b:
                 return Literal(!b, TypeSymbol.Bool, unary.Span);
@@ -65,11 +65,11 @@ internal static class ConstantFolder
                 case BinaryKind.AddInt: return Literal(unchecked(li + ri), TypeSymbol.Int, span);
                 case BinaryKind.SubtractInt: return Literal(unchecked(li - ri), TypeSymbol.Int, span);
                 case BinaryKind.MultiplyInt: return Literal(unchecked(li * ri), TypeSymbol.Int, span);
-                case BinaryKind.DivideInt: return ri == 0 ? null : Literal(li / ri, TypeSymbol.Int, span);
-                case BinaryKind.ModuloInt: return ri == 0 ? null : Literal(li % ri, TypeSymbol.Int, span);
-                case BinaryKind.BitwiseAndInt: return Literal(li & ri, TypeSymbol.Int, span);
-                case BinaryKind.BitwiseOrInt: return Literal(li | ri, TypeSymbol.Int, span);
-                case BinaryKind.BitwiseXorInt: return Literal(li ^ ri, TypeSymbol.Int, span);
+                case BinaryKind.DivideInt: return ri == 0 ? null : Literal(ri == -1 ? unchecked(-li) : li / ri, TypeSymbol.Int, span);
+                case BinaryKind.ModuloInt: return ri == 0 ? null : Literal(ri == -1 ? 0 : li % ri, TypeSymbol.Int, span);
+                case BinaryKind.BitwiseAndInt: return Literal(li & ri, binary.Type, span);
+                case BinaryKind.BitwiseOrInt: return Literal(li | ri, binary.Type, span);
+                case BinaryKind.BitwiseXorInt: return Literal(li ^ ri, binary.Type, span);
                 case BinaryKind.ShiftLeftInt: return Literal(li << (ri & 31), TypeSymbol.Int, span);
                 case BinaryKind.ShiftRightInt: return Literal(li >> (ri & 31), TypeSymbol.Int, span);
                 case BinaryKind.EqualInt: return Literal(li == ri, TypeSymbol.Bool, span);
@@ -121,6 +121,9 @@ internal static class ConstantFolder
     {
         switch (conversion.Kind)
         {
+            case ConversionKind.EnumConversion when operand.Value is int i:
+                return Literal(i, conversion.Type, conversion.Span);
+
             case ConversionKind.IntToFloat when operand.Value is int i:
                 return Literal((double)i, TypeSymbol.Float, conversion.Span);
 

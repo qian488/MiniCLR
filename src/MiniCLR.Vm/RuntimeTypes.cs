@@ -1,4 +1,5 @@
 using MiniCLR.Core.Bytecode;
+using MiniCLR.Runtime;
 
 namespace MiniCLR.Vm;
 
@@ -20,6 +21,12 @@ public sealed class ExecutableMethod
     /// <summary>是否为静态方法。</summary>
     public required bool IsStatic { get; init; }
 
+    /// <summary>实例接收者槽宽，普通对象引用占一槽。</summary>
+    public int InstanceReceiverSlotCount { get; init; } = 1;
+
+    /// <summary>此方法是内联结构体的构造函数。</summary>
+    public bool IsValueConstructor { get; init; }
+
     /// <summary>每个参数的槽位数。</summary>
     public required int[] ParameterSlotCounts { get; init; }
 
@@ -34,6 +41,9 @@ public sealed class ExecutableMethod
 
     /// <summary>槽位 → 局部变量名（调试显示，含 this 与参数槽位）。</summary>
     public IReadOnlyDictionary<int, string> SlotNames { get; init; } = new Dictionary<int, string>();
+
+    /// <summary>帧槽位中保存托管引用的槽位号（精确 GC 根图）。</summary>
+    public IReadOnlyList<int> ReferenceSlots { get; init; } = Array.Empty<int>();
 
     /// <summary>局部变量槽位数（不含参数）。</summary>
     public required int LocalSlotCount { get; init; }
@@ -61,7 +71,7 @@ public sealed class ExecutableMethod
                 total += count;
             }
 
-            return total + (IsStatic ? 0 : 1);
+            return total + (IsStatic ? 0 : InstanceReceiverSlotCount);
         }
     }
 
@@ -70,7 +80,7 @@ public sealed class ExecutableMethod
     {
         get
         {
-            var total = IsStatic ? 0 : 1;
+            var total = IsStatic ? 0 : InstanceReceiverSlotCount;
             foreach (var count in ParameterSlotCounts)
             {
                 total += count;
@@ -125,6 +135,19 @@ public sealed class Frame
 
     /// <summary>是否为程序入口帧。</summary>
     public bool IsEntry;
+
+    /// <summary>此帧执行静态初始化器时对应的类型索引；普通调用为 -1。</summary>
+    internal int InitializingTypeIndex = -1;
+
+    internal MulticastInvocation? PendingDelegateInvocation { get; set; }
+}
+
+internal sealed class MulticastInvocation(IEnumerator<ObjectRef> targets, int argumentEnd)
+{
+    internal IEnumerator<ObjectRef> Targets { get; } = targets;
+    internal int ArgumentEnd { get; } = argumentEnd;
+    internal bool IsContinuation { get; set; }
+    internal bool WaitingForTarget { get; set; }
 }
 
 /// <summary>静态字段存储。</summary>
@@ -207,6 +230,12 @@ public sealed class RuntimeType
     /// <summary>是否为接口。</summary>
     public bool IsInterface { get; init; }
 
+    /// <summary>是否为委托类型。</summary>
+    public bool IsDelegate { get; init; }
+
+    /// <summary>可经泛型变异转换到的闭合接口或委托类型索引，按索引升序。</summary>
+    public int[] VariantTargets { get; init; } = Array.Empty<int>();
+
     /// <summary>是否为数组类型。</summary>
     public bool IsArray { get; init; }
 
@@ -224,6 +253,9 @@ public sealed class RuntimeType
 
     /// <summary>数组元素是否为引用。</summary>
     public bool ElementsAreReferences { get; init; }
+
+    /// <summary>每个数组元素包含的引用槽位偏移。</summary>
+    public int[] ElementReferenceSlots { get; init; } = Array.Empty<int>();
 
     /// <inheritdoc />
     public override string ToString() => Name;

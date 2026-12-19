@@ -31,12 +31,16 @@ public sealed class LocalVariableSymbol
     /// <summary>是否为参数。</summary>
     public bool IsParameter { get; }
 
+    internal CapturedVariable? Capture { get; set; }
+
     /// <summary>源码位置。</summary>
     public SourceSpan Span { get; }
 
     /// <inheritdoc />
     public override string ToString() => Name + "@" + Slot;
 }
+
+internal sealed record CapturedVariable(LocalVariableSymbol Storage, FieldSymbol ValueField, MethodSymbol Constructor);
 
 // ---------------------------------------------------------------- 语句 ----------------------------------------------------------------
 
@@ -276,6 +280,21 @@ public sealed class BoundFieldReadExpression : BoundExpression
     public required FieldSymbol Field { get; init; }
 }
 
+/// <summary>读取或寻址一个内联结构体字段。</summary>
+public sealed class BoundStructFieldExpression : BoundExpression
+{
+    public required BoundExpression Receiver { get; init; }
+    public required FieldSymbol Field { get; init; }
+}
+
+/// <summary>结构体的默认初始化及字段初始化。</summary>
+public sealed class BoundNewStructExpression : BoundExpression
+{
+    public MethodSymbol? Constructor { get; init; }
+    public IReadOnlyList<BoundExpression> Arguments { get; init; } = Array.Empty<BoundExpression>();
+    public IReadOnlyList<(FieldSymbol Field, BoundExpression Value)> Initializers { get; init; } = Array.Empty<(FieldSymbol, BoundExpression)>();
+}
+
 /// <summary>静态字段读取。</summary>
 public sealed class BoundStaticFieldReadExpression : BoundExpression
 {
@@ -343,6 +362,16 @@ public sealed class BoundBinaryExpression : BoundExpression
 
     /// <inheritdoc />
     public override bool IsPure => Left.IsPure && Right.IsPure;
+}
+
+/// <summary>条件表达式，只执行选中的分支。</summary>
+public sealed class BoundConditionalExpression : BoundExpression
+{
+    public required BoundExpression Condition { get; init; }
+    public required BoundExpression WhenTrue { get; init; }
+    public required BoundExpression WhenFalse { get; init; }
+
+    public override bool IsPure => Condition.IsPure && WhenTrue.IsPure && WhenFalse.IsPure;
 }
 
 /// <summary>二元运算符（已决定重载：类型、是否数值提升、是否为字符串拼接等）。</summary>
@@ -493,6 +522,9 @@ public enum BinaryKind
 
     /// <summary>空值合并。</summary>
     Coalesce,
+
+    DelegateCombine,
+    DelegateRemove,
 }
 
 /// <summary>方法调用（含属性访问器调用与运行时内置方法调用）。</summary>
@@ -516,9 +548,23 @@ public sealed class BoundNewObjectExpression : BoundExpression
 {
     public required ClassInfo Class { get; init; }
 
+    public required MethodSymbol Constructor { get; init; }
+
     public required IReadOnlyList<BoundExpression> Arguments { get; init; }
 
     public IReadOnlyList<BoundAssignmentExpression> Initializers { get; init; } = Array.Empty<BoundAssignmentExpression>();
+}
+
+public sealed class BoundNewDelegateExpression : BoundExpression
+{
+    public required MethodSymbol Method { get; init; }
+    public BoundExpression? Receiver { get; init; }
+}
+
+public sealed class BoundDelegateCallExpression : BoundExpression
+{
+    public required BoundExpression Delegate { get; init; }
+    public required IReadOnlyList<BoundExpression> Arguments { get; init; }
 }
 
 /// <summary>数组创建。</summary>
@@ -547,6 +593,8 @@ public sealed class BoundConversionExpression : BoundExpression
 /// <summary>类型转换种类。</summary>
 public enum ConversionKind
 {
+    /// <summary>int 与枚举之间的显式转换，保留槽位值。</summary>
+    EnumConversion,
     /// <summary>int → float。</summary>
     IntToFloat,
 

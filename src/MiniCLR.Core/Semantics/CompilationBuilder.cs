@@ -19,6 +19,7 @@ internal sealed class CompilationBuilder
     private readonly Dictionary<string, ClassInfo> _userTypes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, TypeDeclaration> _genericTemplates = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ClassInfo> _genericInstances = new(StringComparer.Ordinal);
+    private int _genericExpansionDepth;
     private static readonly IReadOnlyDictionary<string, TypeSymbol> EmptyBindings = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
     private readonly List<ClassInfo> _ordered = new();
 
@@ -32,12 +33,35 @@ internal sealed class CompilationBuilder
         _diagnostics.ReportError(code, message, span, CompilationStage.SemanticAnalysis);
 
     /// <summary>构建编译环境。</summary>
-    internal Compilation Build(IReadOnlyList<TypeDeclaration> declarations, IReadOnlyList<Statement>? topLevelStatements = null)
+    internal Compilation Build(IReadOnlyList<TypeDeclaration> declarations, IReadOnlyList<Statement>? topLevelStatements = null,
+        IReadOnlyList<string>? imports = null, IReadOnlyList<GenericTypeRequest>? requestedInstances = null)
     {
+        _compilation.Imports = imports ?? Array.Empty<string>();
         CreateBuiltInTypes();
         RegisterGenericTemplates(declarations);
         CreateUserTypeShells(declarations);
         InstantiateGenericReferences(declarations, topLevelStatements);
+        if (requestedInstances is not null)
+        {
+            foreach (var request in requestedInstances)
+            {
+                var template = _genericTemplates[request.TemplateName];
+                if (request.ArgumentNames.Count != template.TypeParameters.Count)
+                {
+                    Error(DiagnosticCodes.TypeMismatch, "泛型类型 '" + request.TemplateName + "' 的类型实参数量不匹配。", request.Span);
+                    continue;
+                }
+
+                var arguments = request.ArgumentNames.Select(FindClosedType).ToArray();
+                if (arguments.Any(argument => argument is null))
+                {
+                    Error(DiagnosticCodes.UndefinedType, "无法解析泛型方法使用的已闭合类型。", request.Span);
+                    continue;
+                }
+
+                EnsureGenericInstance(request.TemplateName, template, arguments.Cast<TypeSymbol>().ToArray(), request.Span);
+            }
+        }
         ResolveBaseTypes();
         _compilation.SetTypes(_userTypes);
         _compilation.AttachBuiltInMethods();
@@ -50,7 +74,7 @@ internal sealed class CompilationBuilder
 
         foreach (var info in _ordered)
         {
-            if (info.IsUserDefined)
+            if (info.IsUserDefined && !info.IsEnum && !info.IsDelegate)
             {
                 ConstructorSynthesizer.SynthesizeType(info);
             }
@@ -58,10 +82,36 @@ internal sealed class CompilationBuilder
 
         AllocateLayout();
         ValidateContracts();
+        ValidateGenericTypeConstraints();
         RegisterMethods();
 
         return _compilation;
     }
+
+    internal string? FindGenericTemplate(string name, string? namespaceName)
+    {
+        var qualified = Compilation.QualifyTypeName(name, namespaceName, _genericTemplates.ContainsKey, _compilation.Imports);
+        return _genericTemplates.ContainsKey(qualified) ? qualified : null;
+    }
+
+    private TypeSymbol? FindClosedType(string name)
+    {
+        if (name.EndsWith("[]", StringComparison.Ordinal))
+        {
+            return FindClosedType(name[..^2]) is { } element ? TypeSymbol.MakeArray(element) : null;
+        }
+
+        return name switch
+        {
+            "int" => TypeSymbol.Int,
+            "float" => TypeSymbol.Float,
+            "bool" => TypeSymbol.Bool,
+            "char" => TypeSymbol.Char,
+            _ => _userTypes.TryGetValue(name, out var info) ? info.Type : null,
+        };
+    }
+
+    internal sealed record GenericTypeRequest(string TemplateName, IReadOnlyList<string> ArgumentNames, SourceSpan Span);
 
     private bool OrderClassesByInheritance()
     {
@@ -251,7 +301,7 @@ internal sealed class CompilationBuilder
                 continue;
             }
 
-            var info = new ClassInfo(declaration.Name, declaration.IsInterface ? ClassKind.Interface : ClassKind.Class)
+            var info = new ClassInfo(declaration.Name, GetClassKind(declaration))
             {
                 Span = declaration.Span,
                 Declaration = declaration,
@@ -269,6 +319,13 @@ internal sealed class CompilationBuilder
             var declaration = info.Declaration;
             if (declaration is null)
             {
+                continue;
+            }
+
+            if (info.IsEnum || info.IsStruct)
+            {
+                if (info.IsStruct && (declaration.BaseClass is not null || declaration.Interfaces.Count > 0))
+                    Error(DiagnosticCodes.InvalidConversion, "结构体暂不支持继承或接口。", declaration.Span);
                 continue;
             }
 
@@ -313,7 +370,7 @@ internal sealed class CompilationBuilder
                     Error(DiagnosticCodes.UndefinedType, "'" + baseType.Name + "' 是接口，不能作为基类。", declaration.BaseClass.Span);
                     baseType = _compilation.ObjectType;
                 }
-                else if (baseType.IsBuiltIn)
+                else if (baseType.IsBuiltIn || baseType.IsEnum || baseType.IsDelegate || baseType.IsStruct)
                 {
                     Error(DiagnosticCodes.UndefinedType, "内建类型 '" + baseType.Name + "' 不能被继承。", declaration.BaseClass.Span);
                     baseType = _compilation.ObjectType;
@@ -343,9 +400,11 @@ internal sealed class CompilationBuilder
         if (reference.Name is { } name)
         {
             var bindings = owner?.TypeBindings;
+            name = Compilation.QualifyTypeName(name, owner?.Declaration?.Namespace,
+                candidate => _userTypes.ContainsKey(candidate) || _genericTemplates.ContainsKey(candidate), _compilation.Imports);
             if (reference.TypeArguments.Count > 0)
             {
-                return EnsureGenericInstance(name, reference.TypeArguments, bindings ?? EmptyBindings, reference.Span);
+                return EnsureGenericInstance(name, reference.TypeArguments, bindings ?? EmptyBindings, owner?.Declaration?.Namespace, reference.Span);
             }
 
             if (_userTypes.TryGetValue(name, out var info))
@@ -392,12 +451,6 @@ internal sealed class CompilationBuilder
                 continue;
             }
 
-            if (declaration.IsInterface)
-            {
-                Error(DiagnosticCodes.UndefinedType, "暂不支持泛型接口 '" + declaration.Name + "'。", declaration.Span);
-                continue;
-            }
-
             var seenParameters = new HashSet<string>(StringComparer.Ordinal);
             foreach (var parameter in declaration.TypeParameters)
             {
@@ -407,7 +460,88 @@ internal sealed class CompilationBuilder
                 }
             }
 
+            foreach (var constraint in declaration.TypeConstraints)
+            {
+                if (!seenParameters.Contains(constraint.ParameterName))
+                {
+                    Error(DiagnosticCodes.UndefinedType, "未知类型参数 '" + constraint.ParameterName + "'。", constraint.Span);
+                }
+            }
+
             _genericTemplates[declaration.Name] = declaration;
+        }
+
+        foreach (var template in _genericTemplates.Values)
+        {
+            ValidateTypeVariance(template);
+        }
+    }
+
+    private void ValidateTypeVariance(TypeDeclaration declaration)
+    {
+        if (declaration.TypeParameterVariances.Count == 0)
+        {
+            return;
+        }
+
+        var variances = new Dictionary<string, TypeParameterVariance>(StringComparer.Ordinal);
+        foreach (var (name, variance) in declaration.TypeParameters.Zip(declaration.TypeParameterVariances))
+        {
+            variances.TryAdd(name, variance);
+        }
+
+        if (declaration.DelegateSignature is { } signature)
+        {
+            ValidateMethod(signature);
+        }
+
+        foreach (var parent in declaration.Interfaces)
+        {
+            Validate(parent, TypeParameterVariance.Covariant);
+        }
+
+        foreach (var member in declaration.Members)
+        {
+            if (member is MethodDeclaration method) ValidateMethod(method);
+            else if (member is PropertyDeclaration property)
+            {
+                if (property.Getter is not null) Validate(property.Type, TypeParameterVariance.Covariant);
+                if (property.Setter is not null) Validate(property.Type, TypeParameterVariance.Contravariant);
+            }
+        }
+
+        void ValidateMethod(MethodDeclaration method)
+        {
+            Validate(method.ReturnType, TypeParameterVariance.Covariant);
+            foreach (var parameter in method.Parameters)
+            {
+                Validate(parameter.Type, TypeParameterVariance.Contravariant);
+            }
+        }
+
+        void Validate(TypeReference reference, TypeParameterVariance position)
+        {
+            if (reference.Name is not { } name) return;
+            if (reference.IsArray) position = TypeParameterVariance.Invariant;
+            if (reference.TypeArguments.Count == 0 && variances.TryGetValue(name, out var variance))
+            {
+                if (variance != TypeParameterVariance.Invariant && variance != position)
+                {
+                    Error(DiagnosticCodes.InvalidConversion, "类型参数 '" + name + "' 的变异方向与当前位置不兼容。", reference.Span);
+                }
+                return;
+            }
+
+            if (reference.TypeArguments.Count == 0) return;
+            var templateName = Compilation.QualifyTypeName(name, declaration.Namespace, _genericTemplates.ContainsKey, _compilation.Imports);
+            var nestedVariances = _genericTemplates.GetValueOrDefault(templateName)?.TypeParameterVariances;
+            for (var i = 0; i < reference.TypeArguments.Count; i++)
+            {
+                var nestedVariance = nestedVariances is not null && i < nestedVariances.Count
+                    ? nestedVariances[i]
+                    : TypeParameterVariance.Invariant;
+                Validate(reference.TypeArguments[i], (TypeParameterVariance)((int)position * (int)nestedVariance));
+            }
         }
     }
 
@@ -426,12 +560,13 @@ internal sealed class CompilationBuilder
 
         if (topLevelStatements is not null)
         {
-            ScanStatements(topLevelStatements, EmptyBindings);
+            ScanStatements(topLevelStatements, EmptyBindings, namespaceName: null);
         }
     }
 
     /// <summary>取得（或创建）泛型类型的单态实例，例如 Box + [int] → Box&lt;int&gt;。</summary>
-    private ClassInfo? EnsureGenericInstance(string templateName, IReadOnlyList<TypeReference> argumentReferences, IReadOnlyDictionary<string, TypeSymbol> bindings, SourceSpan span)
+    private ClassInfo? EnsureGenericInstance(string templateName, IReadOnlyList<TypeReference> argumentReferences,
+        IReadOnlyDictionary<string, TypeSymbol> bindings, string? namespaceName, SourceSpan span)
     {
         if (!_genericTemplates.TryGetValue(templateName, out var template))
         {
@@ -451,7 +586,7 @@ internal sealed class CompilationBuilder
         var arguments = new List<TypeSymbol>(argumentReferences.Count);
         foreach (var argumentReference in argumentReferences)
         {
-            var argument = ResolveGenericArgument(argumentReference, bindings);
+            var argument = ResolveGenericArgument(argumentReference, bindings, namespaceName);
             if (argument is null)
             {
                 return null;
@@ -460,10 +595,21 @@ internal sealed class CompilationBuilder
             arguments.Add(argument);
         }
 
+        return EnsureGenericInstance(templateName, template, arguments, span);
+    }
+
+    private ClassInfo? EnsureGenericInstance(string templateName, TypeDeclaration template, IReadOnlyList<TypeSymbol> arguments, SourceSpan span)
+    {
         var name = templateName + "<" + string.Join(", ", arguments.Select(a => a.Name)) + ">";
         if (_genericInstances.TryGetValue(name, out var existing))
         {
             return existing;
+        }
+
+        if (_genericExpansionDepth >= 128)
+        {
+            Error(DiagnosticCodes.InvalidConversion, "泛型类型 '" + templateName + "' 的实例化深度超过上限。", span);
+            return null;
         }
 
         var typeBindings = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
@@ -472,25 +618,42 @@ internal sealed class CompilationBuilder
             typeBindings[template.TypeParameters[i]] = arguments[i];
         }
 
-        var info = new ClassInfo(name, ClassKind.Class)
+        var info = new ClassInfo(name, GetClassKind(template))
         {
             Span = template.Span,
             Declaration = template,
             GenericTemplateName = template.Name,
             TypeBindings = typeBindings,
-            BaseType = _compilation.ObjectType,
+            BaseType = template.IsInterface || template.IsStruct ? null : _compilation.ObjectType,
         };
         _genericInstances[name] = info;
         _userTypes[name] = info;
         _ordered.Add(info);
 
         // 在该实例化的类型参数绑定下扫描模板：触发嵌套泛型实例化与自引用实例化。
-        ScanDeclaration(template, typeBindings);
+        _genericExpansionDepth++;
+        try
+        {
+            ScanDeclaration(template, typeBindings);
+        }
+        finally
+        {
+            _genericExpansionDepth--;
+        }
         return info;
     }
 
+    private static ClassKind GetClassKind(TypeDeclaration declaration) => declaration switch
+    {
+        { IsStruct: true } => ClassKind.Struct,
+        { IsDelegate: true } => ClassKind.Delegate,
+        { IsEnum: true } => ClassKind.Enum,
+        { IsInterface: true } => ClassKind.Interface,
+        _ => ClassKind.Class,
+    };
+
     /// <summary>解析泛型实参（可使用外层类型参数绑定，也允许嵌套泛型实例化）。</summary>
-    private TypeSymbol? ResolveGenericArgument(TypeReference reference, IReadOnlyDictionary<string, TypeSymbol> bindings)
+    private TypeSymbol? ResolveGenericArgument(TypeReference reference, IReadOnlyDictionary<string, TypeSymbol> bindings, string? namespaceName)
     {
         if (reference.BuiltIn is { } builtIn)
         {
@@ -524,9 +687,11 @@ internal sealed class CompilationBuilder
             return reference.IsArray ? TypeSymbol.MakeArray(bound) : bound;
         }
 
+        var name = Compilation.QualifyTypeName(reference.Name, namespaceName,
+            candidate => _userTypes.ContainsKey(candidate) || _genericTemplates.ContainsKey(candidate), _compilation.Imports);
         if (reference.TypeArguments.Count > 0)
         {
-            var instance = EnsureGenericInstance(reference.Name, reference.TypeArguments, bindings, reference.Span);
+            var instance = EnsureGenericInstance(name, reference.TypeArguments, bindings, namespaceName, reference.Span);
             if (instance is null)
             {
                 return null;
@@ -535,12 +700,12 @@ internal sealed class CompilationBuilder
             return reference.IsArray ? TypeSymbol.MakeArray(instance.Type) : instance.Type;
         }
 
-        if (_userTypes.TryGetValue(reference.Name, out var info))
+        if (_userTypes.TryGetValue(name, out var info))
         {
             return reference.IsArray ? TypeSymbol.MakeArray(info.Type) : info.Type;
         }
 
-        if (_genericTemplates.ContainsKey(reference.Name))
+        if (_genericTemplates.ContainsKey(name))
         {
             Error(DiagnosticCodes.UndefinedType, "泛型类型 '" + reference.Name + "' 需要类型实参。", reference.Span);
             return null;
@@ -552,14 +717,32 @@ internal sealed class CompilationBuilder
 
     private void ScanDeclaration(TypeDeclaration declaration, IReadOnlyDictionary<string, TypeSymbol> bindings)
     {
+        var namespaceName = declaration.Namespace;
         if (declaration.BaseClass is not null)
         {
-            ScanTypeReference(declaration.BaseClass, bindings);
+            ScanTypeReference(declaration.BaseClass, bindings, namespaceName);
         }
 
         foreach (var iface in declaration.Interfaces)
         {
-            ScanTypeReference(iface, bindings);
+            ScanTypeReference(iface, bindings, namespaceName);
+        }
+
+        foreach (var constraint in declaration.TypeConstraints)
+        {
+            if (constraint.RequiredType is { } required)
+            {
+                ScanTypeReference(required, bindings, namespaceName);
+            }
+        }
+
+        if (declaration.DelegateSignature is { } signature)
+        {
+            ScanTypeReference(signature.ReturnType, bindings, namespaceName);
+            foreach (var parameter in signature.Parameters)
+            {
+                ScanTypeReference(parameter.Type, bindings, namespaceName);
+            }
         }
 
         foreach (var member in declaration.Members)
@@ -567,43 +750,49 @@ internal sealed class CompilationBuilder
             switch (member)
             {
                 case FieldDeclaration field:
-                    ScanTypeReference(field.Type, bindings);
+                    ScanTypeReference(field.Type, bindings, namespaceName);
                     if (field.Initializer is not null)
                     {
-                        ScanExpression(field.Initializer, bindings);
+                        ScanExpression(field.Initializer, bindings, namespaceName);
                     }
 
                     break;
 
                 case PropertyDeclaration property:
-                    ScanTypeReference(property.Type, bindings);
+                    ScanTypeReference(property.Type, bindings, namespaceName);
                     if (property.Initializer is not null)
                     {
-                        ScanExpression(property.Initializer, bindings);
+                        ScanExpression(property.Initializer, bindings, namespaceName);
                     }
 
                     if (property.Getter is not null)
                     {
-                        ScanStatement(property.Getter, bindings);
+                        ScanStatement(property.Getter, bindings, namespaceName);
                     }
 
                     if (property.Setter is not null)
                     {
-                        ScanStatement(property.Setter, bindings);
+                        ScanStatement(property.Setter, bindings, namespaceName);
                     }
 
                     break;
 
                 case MethodDeclaration method:
-                    ScanTypeReference(method.ReturnType, bindings);
+                    if (!ContainsMethodTypeParameter(method.ReturnType, method.TypeParameters))
+                    {
+                        ScanTypeReference(method.ReturnType, bindings, namespaceName);
+                    }
                     foreach (var parameter in method.Parameters)
                     {
-                        ScanTypeReference(parameter.Type, bindings);
+                        if (!ContainsMethodTypeParameter(parameter.Type, method.TypeParameters))
+                        {
+                            ScanTypeReference(parameter.Type, bindings, namespaceName);
+                        }
                     }
 
-                    if (method.Body is not null)
+                    if (method.Body is not null && method.TypeParameters.Count == 0)
                     {
-                        ScanStatement(method.Body, bindings);
+                        ScanStatement(method.Body, bindings, namespaceName);
                     }
 
                     break;
@@ -611,184 +800,208 @@ internal sealed class CompilationBuilder
         }
     }
 
-    private void ScanTypeReference(TypeReference reference, IReadOnlyDictionary<string, TypeSymbol> bindings)
+    private static bool ContainsMethodTypeParameter(TypeReference type, IEnumerable<string> parameters) =>
+        type.TypeArguments.Count == 0
+            ? type.Name is not null && parameters.Contains(type.Name, StringComparer.Ordinal)
+            : type.TypeArguments.Any(argument => ContainsMethodTypeParameter(argument, parameters));
+
+    private void ScanTypeReference(TypeReference reference, IReadOnlyDictionary<string, TypeSymbol> bindings, string? namespaceName)
     {
-        if (reference.BuiltIn is null && reference.Name is { } name && reference.TypeArguments.Count > 0 && _genericTemplates.ContainsKey(name))
+        if (reference.BuiltIn is null && reference.Name is { } name && reference.TypeArguments.Count > 0)
         {
-            EnsureGenericInstance(name, reference.TypeArguments, bindings, reference.Span);
-            return;
+            var templateName = Compilation.QualifyTypeName(name, namespaceName, _genericTemplates.ContainsKey, _compilation.Imports);
+            if (_genericTemplates.ContainsKey(templateName))
+            {
+                EnsureGenericInstance(templateName, reference.TypeArguments, bindings, namespaceName, reference.Span);
+                return;
+            }
         }
 
         foreach (var argument in reference.TypeArguments)
         {
-            ScanTypeReference(argument, bindings);
+            ScanTypeReference(argument, bindings, namespaceName);
         }
     }
 
-    private void ScanStatements(IReadOnlyList<Statement> statements, IReadOnlyDictionary<string, TypeSymbol> bindings)
+    private void ScanStatements(IReadOnlyList<Statement> statements, IReadOnlyDictionary<string, TypeSymbol> bindings, string? namespaceName)
     {
         foreach (var statement in statements)
         {
-            ScanStatement(statement, bindings);
+            ScanStatement(statement, bindings, namespaceName);
         }
     }
 
-    private void ScanStatement(Statement statement, IReadOnlyDictionary<string, TypeSymbol> bindings)
+    private void ScanStatement(Statement statement, IReadOnlyDictionary<string, TypeSymbol> bindings, string? namespaceName)
     {
         switch (statement)
         {
             case BlockStatement block:
-                ScanStatements(block.Statements, bindings);
+                ScanStatements(block.Statements, bindings, namespaceName);
                 break;
             case VariableDeclarationStatement declaration:
-                ScanTypeReference(declaration.Type, bindings);
+                ScanTypeReference(declaration.Type, bindings, namespaceName);
                 if (declaration.Initializer is not null)
                 {
-                    ScanExpression(declaration.Initializer, bindings);
+                    ScanExpression(declaration.Initializer, bindings, namespaceName);
                 }
 
                 break;
             case ExpressionStatement expressionStatement:
-                ScanExpression(expressionStatement.Expression, bindings);
+                ScanExpression(expressionStatement.Expression, bindings, namespaceName);
                 break;
             case IfStatement ifStatement:
-                ScanExpression(ifStatement.Condition, bindings);
-                ScanStatement(ifStatement.Then, bindings);
+                ScanExpression(ifStatement.Condition, bindings, namespaceName);
+                ScanStatement(ifStatement.Then, bindings, namespaceName);
                 if (ifStatement.Else is not null)
                 {
-                    ScanStatement(ifStatement.Else, bindings);
+                    ScanStatement(ifStatement.Else, bindings, namespaceName);
                 }
 
                 break;
             case WhileStatement whileStatement:
-                ScanExpression(whileStatement.Condition, bindings);
-                ScanStatement(whileStatement.Body, bindings);
+                ScanExpression(whileStatement.Condition, bindings, namespaceName);
+                ScanStatement(whileStatement.Body, bindings, namespaceName);
                 break;
             case ForStatement forStatement:
                 if (forStatement.Initializer is not null)
                 {
-                    ScanStatement(forStatement.Initializer, bindings);
+                    ScanStatement(forStatement.Initializer, bindings, namespaceName);
                 }
 
                 if (forStatement.Condition is not null)
                 {
-                    ScanExpression(forStatement.Condition, bindings);
+                    ScanExpression(forStatement.Condition, bindings, namespaceName);
                 }
 
                 if (forStatement.Increment is not null)
                 {
-                    ScanExpression(forStatement.Increment, bindings);
+                    ScanExpression(forStatement.Increment, bindings, namespaceName);
                 }
 
-                ScanStatement(forStatement.Body, bindings);
+                ScanStatement(forStatement.Body, bindings, namespaceName);
                 break;
             case ForeachStatement foreachStatement:
-                ScanTypeReference(foreachStatement.ElementType, bindings);
-                ScanExpression(foreachStatement.Iterable, bindings);
-                ScanStatement(foreachStatement.Body, bindings);
+                ScanTypeReference(foreachStatement.ElementType, bindings, namespaceName);
+                ScanExpression(foreachStatement.Iterable, bindings, namespaceName);
+                ScanStatement(foreachStatement.Body, bindings, namespaceName);
                 break;
             case SwitchStatement switchStatement:
-                ScanExpression(switchStatement.Value, bindings);
+                ScanExpression(switchStatement.Value, bindings, namespaceName);
                 foreach (var section in switchStatement.Sections)
                 {
                     foreach (var label in section.Labels)
                     {
-                        ScanExpression(label, bindings);
+                        ScanExpression(label, bindings, namespaceName);
                     }
 
-                    ScanStatements(section.Statements, bindings);
+                    ScanStatements(section.Statements, bindings, namespaceName);
                 }
 
                 break;
             case ReturnStatement returnStatement:
                 if (returnStatement.Value is not null)
                 {
-                    ScanExpression(returnStatement.Value, bindings);
+                    ScanExpression(returnStatement.Value, bindings, namespaceName);
                 }
 
                 break;
             case ThrowStatement throwStatement:
-                ScanExpression(throwStatement.Value, bindings);
+                ScanExpression(throwStatement.Value, bindings, namespaceName);
                 break;
             case TryStatement tryStatement:
-                ScanStatement(tryStatement.TryBlock, bindings);
+                ScanStatement(tryStatement.TryBlock, bindings, namespaceName);
                 if (tryStatement.CatchBlock is not null)
                 {
-                    ScanStatement(tryStatement.CatchBlock, bindings);
+                    ScanStatement(tryStatement.CatchBlock, bindings, namespaceName);
                 }
 
                 if (tryStatement.FinallyBlock is not null)
                 {
-                    ScanStatement(tryStatement.FinallyBlock, bindings);
+                    ScanStatement(tryStatement.FinallyBlock, bindings, namespaceName);
                 }
 
                 break;
         }
     }
 
-    private void ScanExpression(Expression expression, IReadOnlyDictionary<string, TypeSymbol> bindings)
+    private void ScanExpression(Expression expression, IReadOnlyDictionary<string, TypeSymbol> bindings, string? namespaceName)
     {
         switch (expression)
         {
             case BinaryExpression binary:
-                ScanExpression(binary.Left, bindings);
-                ScanExpression(binary.Right, bindings);
+                ScanExpression(binary.Left, bindings, namespaceName);
+                ScanExpression(binary.Right, bindings, namespaceName);
                 break;
             case UnaryExpression unary:
-                ScanExpression(unary.Operand, bindings);
+                ScanExpression(unary.Operand, bindings, namespaceName);
                 break;
             case PostfixExpression postfix:
-                ScanExpression(postfix.Operand, bindings);
+                ScanExpression(postfix.Operand, bindings, namespaceName);
                 break;
             case AssignmentExpression assignment:
-                ScanExpression(assignment.Target, bindings);
-                ScanExpression(assignment.Value, bindings);
+                ScanExpression(assignment.Target, bindings, namespaceName);
+                ScanExpression(assignment.Value, bindings, namespaceName);
                 break;
             case MemberAccessExpression memberAccess:
-                ScanExpression(memberAccess.Target, bindings);
+                ScanExpression(memberAccess.Target, bindings, namespaceName);
                 break;
             case CallExpression call:
-                ScanExpression(call.Callee, bindings);
+                ScanExpression(call.Callee, bindings, namespaceName);
+                foreach (var typeArgument in call.TypeArguments)
+                {
+                    ScanTypeReference(typeArgument, bindings, namespaceName);
+                }
                 foreach (var argument in call.Arguments)
                 {
-                    ScanExpression(argument, bindings);
+                    ScanExpression(argument, bindings, namespaceName);
                 }
 
                 break;
             case IndexExpression index:
-                ScanExpression(index.Target, bindings);
-                ScanExpression(index.Index, bindings);
+                ScanExpression(index.Target, bindings, namespaceName);
+                ScanExpression(index.Index, bindings, namespaceName);
                 break;
             case NewExpression newExpression:
-                ScanTypeReference(newExpression.Type, bindings);
+                ScanTypeReference(newExpression.Type, bindings, namespaceName);
                 foreach (var argument in newExpression.Arguments)
                 {
-                    ScanExpression(argument, bindings);
+                    ScanExpression(argument, bindings, namespaceName);
                 }
 
                 if (newExpression.ArrayLength is not null)
                 {
-                    ScanExpression(newExpression.ArrayLength, bindings);
+                    ScanExpression(newExpression.ArrayLength, bindings, namespaceName);
                 }
 
                 foreach (var initializer in newExpression.Initializers)
                 {
-                    ScanExpression(initializer.Value, bindings);
+                    ScanExpression(initializer.Value, bindings, namespaceName);
                 }
 
                 break;
             case CastExpression cast:
-                ScanExpression(cast.Operand, bindings);
-                ScanTypeReference(cast.TargetType, bindings);
+                ScanExpression(cast.Operand, bindings, namespaceName);
+                ScanTypeReference(cast.TargetType, bindings, namespaceName);
                 break;
             case IsExpression isExpression:
-                ScanExpression(isExpression.Operand, bindings);
-                ScanTypeReference(isExpression.TargetType, bindings);
+                ScanExpression(isExpression.Operand, bindings, namespaceName);
+                ScanTypeReference(isExpression.TargetType, bindings, namespaceName);
                 break;
             case ConditionalExpression conditional:
-                ScanExpression(conditional.Condition, bindings);
-                ScanExpression(conditional.WhenTrue, bindings);
-                ScanExpression(conditional.WhenFalse, bindings);
+                ScanExpression(conditional.Condition, bindings, namespaceName);
+                ScanExpression(conditional.WhenTrue, bindings, namespaceName);
+                ScanExpression(conditional.WhenFalse, bindings, namespaceName);
+                break;
+            case InterpolatedStringExpression interpolated:
+                foreach (var part in interpolated.Parts) ScanExpression(part, bindings, namespaceName);
+                break;
+            case LambdaExpression lambda:
+                foreach (var parameter in lambda.Parameters)
+                {
+                    if (parameter.Type is { } type) ScanTypeReference(type, bindings, namespaceName);
+                }
+                if (lambda.ExpressionBody is { } expressionBody) ScanExpression(expressionBody, bindings, namespaceName);
+                if (lambda.BlockBody is { } blockBody) ScanStatement(blockBody, bindings, namespaceName);
                 break;
         }
     }
@@ -802,7 +1015,21 @@ internal sealed class CompilationBuilder
             var info = _ordered[index];
             if (info.Declaration is { } declaration)
             {
-                DeclareTypeMembers(info, declaration);
+                if (info.IsDelegate && declaration.DelegateSignature is { } delegateSignature)
+                {
+                    var returnType = ResolveType(delegateSignature.ReturnType, info);
+                    if (returnType is not null)
+                    {
+                        info.DelegateSignature = new MethodSymbol(info, "Invoke", returnType, isStatic: false)
+                        {
+                            Parameters = ResolveParameters(delegateSignature, info),
+                            Span = delegateSignature.Span,
+                        };
+                    }
+                }
+                else if (info.IsEnum) DeclareEnumMembers(info, declaration);
+                else if (info.IsStruct) DeclareStructMembers(info, declaration);
+                else DeclareTypeMembers(info, declaration);
             }
         }
 
@@ -813,6 +1040,142 @@ internal sealed class CompilationBuilder
             info.InstanceFields = inheritedFields.Concat(info.DeclaredInstanceFields).ToList();
 
             info.AllInterfaces = CollectInterfaces(info.Interfaces, info.BaseType?.AllInterfaces);
+        }
+    }
+
+    private void DeclareEnumMembers(ClassInfo info, TypeDeclaration declaration)
+    {
+        var values = new Dictionary<string, int>(StringComparer.Ordinal);
+        long next = 0;
+        foreach (var member in declaration.EnumMembers)
+        {
+            if (values.ContainsKey(member.Name))
+            {
+                Error(DiagnosticCodes.DuplicateDeclaration, "枚举成员 '" + member.Name + "' 重复定义。", member.Span);
+                continue;
+            }
+
+            try
+            {
+                var value = member.Value is null ? checked((int)next) : EvaluateEnumValue(member.Value, values, info.Name);
+                values.Add(member.Name, value);
+                next = (long)value + 1;
+            }
+            catch (Exception ex) when (ex is ArithmeticException or InvalidOperationException)
+            {
+                Error(DiagnosticCodes.InvalidInitializer, "枚举成员必须是 int 范围内的常量表达式。", member.Span);
+            }
+        }
+
+        info.EnumValues = values;
+    }
+
+    private void DeclareStructMembers(ClassInfo info, TypeDeclaration declaration)
+    {
+        var fields = new List<FieldSymbol>();
+        var staticFields = new List<FieldSymbol>();
+        var properties = new List<PropertySymbol>();
+        var methods = new Dictionary<string, MethodSymbol>(StringComparer.Ordinal);
+        var autoPropertyFields = new Dictionary<string, FieldSymbol>(StringComparer.Ordinal);
+        var interfaceMethods = new List<InterfaceMethodSymbol>();
+        var memberNames = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var member in declaration.Members)
+        {
+            if (member is MethodDeclaration constructor && (constructor.Name == info.Name ||
+                constructor.Name == info.GenericTemplateName || info.Name.EndsWith("." + constructor.Name, StringComparison.Ordinal)))
+            {
+                if (constructor.IsStatic || constructor.IsVirtual || constructor.IsOverride || constructor.TypeParameters.Count > 0)
+                {
+                    Error(DiagnosticCodes.ConstructorViolation, "结构体构造函数不能是静态、虚、重写或泛型方法。", constructor.Span);
+                    continue;
+                }
+
+                DeclareMethod(info, constructor, methods, fields, staticFields, interfaceMethods);
+                continue;
+            }
+
+            var isMethod = member is MethodDeclaration;
+            if (!memberNames.TryAdd(member.Name, isMethod) && (!isMethod || !memberNames[member.Name]))
+            {
+                Error(DiagnosticCodes.DuplicateDeclaration, "结构体 '" + info.Name + "' 中重复定义了成员 '" + member.Name + "'。", member.Span);
+                continue;
+            }
+
+            switch (member)
+            {
+                case FieldDeclaration { IsConst: false } field:
+                    DeclareField(info, field, fields, staticFields);
+                    break;
+                case MethodDeclaration { IsStatic: true, IsVirtual: false, IsOverride: false } method:
+                    DeclareMethod(info, method, methods, fields, staticFields, interfaceMethods);
+                    break;
+                case PropertyDeclaration { IsStatic: true, IsVirtual: false, IsOverride: false } property:
+                    DeclareProperty(info, property, properties, fields, staticFields, autoPropertyFields, interfaceMethods);
+                    break;
+                default:
+                    Error(DiagnosticCodes.InvalidInitializer, "结构体支持构造函数、字段及普通静态方法和属性。", member.Span);
+                    break;
+            }
+        }
+
+        if (info.Constructor is null && fields.Any(field => field.Declaration?.Initializer is not null))
+        {
+            var initializer = new MethodSymbol(info, MethodSymbol.ConstructorName, TypeSymbol.Void, isStatic: false)
+            {
+                Body = new BlockStatement { Span = declaration.Span },
+                Span = declaration.Span,
+            };
+            methods.Add(initializer.SignatureKey, initializer);
+            info.Constructor = initializer;
+        }
+
+        info.DeclaredInstanceFields = fields;
+        info.InstanceFields = fields;
+        info.StaticFields = staticFields;
+        info.Properties = properties;
+        info.Methods = methods;
+    }
+
+    private static int EvaluateEnumValue(Expression expression, IReadOnlyDictionary<string, int> values, string enumName)
+    {
+        checked
+        {
+            switch (expression)
+            {
+                case IntLiteralExpression literal: return literal.Value;
+                case CharLiteralExpression literal: return literal.Value;
+                case IdentifierExpression identifier when values.TryGetValue(identifier.Name, out var value): return value;
+                case MemberAccessExpression { Target: IdentifierExpression type } member when
+                    (type.Name == enumName || enumName.EndsWith("." + type.Name, StringComparison.Ordinal)) && values.TryGetValue(member.Member, out var value):
+                    return value;
+                case UnaryExpression unary:
+                    var operand = EvaluateEnumValue(unary.Operand, values, enumName);
+                    return unary.Operator switch
+                    {
+                        UnaryOperator.Plus => operand,
+                        UnaryOperator.Negate => -operand,
+                        UnaryOperator.BitwiseNot => ~operand,
+                        _ => throw new InvalidOperationException(),
+                    };
+                case BinaryExpression binary:
+                    var left = EvaluateEnumValue(binary.Left, values, enumName);
+                    var right = EvaluateEnumValue(binary.Right, values, enumName);
+                    return binary.Operator switch
+                    {
+                        BinaryOperator.Add => left + right,
+                        BinaryOperator.Subtract => left - right,
+                        BinaryOperator.Multiply => left * right,
+                        BinaryOperator.Divide => left / right,
+                        BinaryOperator.Modulo => left % right,
+                        BinaryOperator.BitwiseAnd => left & right,
+                        BinaryOperator.BitwiseOr => left | right,
+                        BinaryOperator.BitwiseXor => left ^ right,
+                        BinaryOperator.ShiftLeft => left << right,
+                        BinaryOperator.ShiftRight => left >> right,
+                        _ => throw new InvalidOperationException(),
+                    };
+                default: throw new InvalidOperationException();
+            }
         }
     }
 
@@ -828,7 +1191,7 @@ internal sealed class CompilationBuilder
         var autoPropertyFields = new Dictionary<string, FieldSymbol>(StringComparer.Ordinal);
         foreach (var property in declaration.Members.OfType<PropertyDeclaration>())
         {
-            if (!property.IsAuto || info.IsInterface)
+            if (!property.IsAuto || property.IsStatic || info.IsInterface)
             {
                 continue;
             }
@@ -926,7 +1289,8 @@ internal sealed class CompilationBuilder
             return;
         }
 
-        if (IsMemberNameTaken(info, declaration.Name, instanceFields, staticFields, interfaceMethods: null))
+        if (properties.Any(property => property.Name == declaration.Name) ||
+            IsMemberNameTaken(info, declaration.Name, instanceFields, staticFields, interfaceMethods: null))
         {
             Error(DiagnosticCodes.DuplicateDeclaration, "'" + info.Name + "' 中重复定义了成员 '" + declaration.Name + "'。", declaration.Span);
             return;
@@ -951,12 +1315,20 @@ internal sealed class CompilationBuilder
             }
         }
 
+        autoPropertyFields.TryGetValue(declaration.Name, out var backing);
+        if (declaration.IsAuto && declaration.IsStatic && !info.IsInterface)
+        {
+            backing = new FieldSymbol(info, "<" + declaration.Name + ">k__BackingField", type,
+                isStatic: true, isConst: false, isAutoPropertyBacking: true, MemberVisibility.Private);
+            staticFields.Add(backing);
+        }
+
         var symbol = new PropertySymbol(info, declaration.Name, type, declaration.IsStatic, declaration.Visibility, declaration.Span)
         {
             Declaration = declaration,
             IsVirtual = declaration.IsVirtual,
             IsOverride = declaration.IsOverride,
-            BackingField = autoPropertyFields.TryGetValue(declaration.Name, out var backing) ? backing : null,
+            BackingField = backing,
         };
         properties.Add(symbol);
     }
@@ -964,15 +1336,18 @@ internal sealed class CompilationBuilder
     private void DeclareMethod(ClassInfo info, MethodDeclaration declaration, Dictionary<string, MethodSymbol> methods, List<FieldSymbol> instanceFields, List<FieldSymbol> staticFields, List<InterfaceMethodSymbol> interfaceMethodSink)
     {
         // 构造函数：名字与类型名相同（泛型实例化类型的模板名为 GenericTemplateName）。
-        if (!info.IsInterface && (declaration.Name == info.Name || declaration.Name == info.GenericTemplateName))
+        var declaringName = info.GenericTemplateName ?? info.Name;
+        if (!info.IsInterface && (declaration.Name == declaringName ||
+            declaringName.EndsWith("." + declaration.Name, StringComparison.Ordinal)))
         {
-            if (methods.ContainsKey(MethodSymbol.ConstructorName))
+            var ctorParameters = ResolveParameters(declaration, info);
+            var ctorKey = MethodSymbol.ConstructorName + "/" + string.Join(",", ctorParameters.Select(parameter => parameter.Type.Name));
+            if (methods.ContainsKey(ctorKey))
             {
-                Error(DiagnosticCodes.DuplicateDeclaration, "类型 '" + info.Name + "' 只能定义一个构造函数。", declaration.Span);
+                Error(DiagnosticCodes.DuplicateDeclaration, "类型 '" + info.Name + "' 中存在重复的构造函数签名。", declaration.Span);
                 return;
             }
 
-            var ctorParameters = ResolveParameters(declaration, info);
             var ctor = new MethodSymbol(info, MethodSymbol.ConstructorName, TypeSymbol.Void, isStatic: false)
             {
                 Parameters = ctorParameters,
@@ -980,28 +1355,56 @@ internal sealed class CompilationBuilder
                 IsUserCode = true,
                 Span = declaration.Span,
             };
-            methods[MethodSymbol.ConstructorName] = ctor;
-            info.Constructor = ctor;
+            methods[ctorKey] = ctor;
+            info.Constructor ??= ctor;
             return;
         }
 
-        var returnType = ResolveType(declaration.ReturnType, info);
+        var genericBindings = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
+        foreach (var parameter in declaration.TypeParameters)
+        {
+            if (!genericBindings.TryAdd(parameter, TypeSymbol.ReferenceType(parameter)))
+            {
+                Error(DiagnosticCodes.DuplicateParameter, "重复的泛型方法类型参数 '" + parameter + "'。", declaration.Span);
+            }
+        }
+
+        foreach (var constraint in declaration.TypeConstraints)
+        {
+            if (!genericBindings.ContainsKey(constraint.ParameterName))
+            {
+                Error(DiagnosticCodes.UndefinedType, "未知类型参数 '" + constraint.ParameterName + "'。", constraint.Span);
+            }
+        }
+
+        if (declaration.TypeParameters.Count > 0 && (info.IsInterface || declaration.IsVirtual || declaration.IsOverride))
+        {
+            Error(DiagnosticCodes.InvalidConversion, "泛型方法暂不支持接口或虚分派。", declaration.Span);
+            return;
+        }
+        var returnType = ResolveType(declaration.ReturnType, info, genericBindings);
         if (returnType is null)
         {
             return;
         }
 
-        if (methods.ContainsKey(declaration.Name) ||
+        var parameters = ResolveParameters(declaration, info, genericBindings);
+        var methodSignature = declaration.Name + "/" + string.Join(",", parameters.Select(parameter => parameter.Type.Name));
+        if (methods.ContainsKey(methodSignature) ||
             IsMemberNameTaken(info, declaration.Name, instanceFields, staticFields, interfaceMethods: null))
         {
             Error(DiagnosticCodes.DuplicateDeclaration, "'" + info.Name + "' 中重复定义了成员 '" + declaration.Name + "'。", declaration.Span);
             return;
         }
 
-        var parameters = ResolveParameters(declaration, info);
-
         if (info.IsInterface)
         {
+            if (interfaceMethodSink.Any(contract => contract.Name == declaration.Name && SameParameterTypes(contract.Parameters, parameters)))
+            {
+                Error(DiagnosticCodes.DuplicateDeclaration, "接口 '" + info.Name + "' 中存在重复的方法签名。", declaration.Span);
+                return;
+            }
+
             if (declaration.IsStatic)
             {
                 Error(DiagnosticCodes.DuplicateModifier, "接口方法不能是静态的。", declaration.Span);
@@ -1030,19 +1433,26 @@ internal sealed class CompilationBuilder
             IsVirtual = declaration.IsVirtual,
             IsOverride = declaration.IsOverride,
             Span = declaration.Span,
+            GenericTypeParameters = declaration.TypeParameters,
+            GenericBindings = genericBindings,
+            GenericConstraints = declaration.TypeConstraints,
+            GenericDeclaration = declaration.TypeParameters.Count > 0 ? declaration : null,
         };
-        methods[declaration.Name] = symbol;
+        methods[methodSignature] = symbol;
         _compilation.AddMethod(info.Name + "." + declaration.Name + "/" + parameters.Count, symbol);
     }
 
-    private IReadOnlyList<ParameterSymbol> ResolveParameters(MethodDeclaration declaration, ClassInfo? owner = null)
+    private IReadOnlyList<ParameterSymbol> ResolveParameters(
+        MethodDeclaration declaration,
+        ClassInfo? owner = null,
+        IReadOnlyDictionary<string, TypeSymbol>? additionalBindings = null)
     {
         var parameters = new List<ParameterSymbol>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         for (var index = 0; index < declaration.Parameters.Count; index++)
         {
             var parameter = declaration.Parameters[index];
-            var type = ResolveType(parameter.Type, owner);
+            var type = ResolveType(parameter.Type, owner, additionalBindings);
             if (type is null)
             {
                 continue;
@@ -1092,7 +1502,10 @@ internal sealed class CompilationBuilder
         return interfaceMethods?.Any(m => m.Name == name) == true;
     }
 
-    private TypeSymbol? ResolveType(TypeReference reference, ClassInfo? owner = null)
+    private TypeSymbol? ResolveType(
+        TypeReference reference,
+        ClassInfo? owner = null,
+        IReadOnlyDictionary<string, TypeSymbol>? additionalBindings = null)
     {
         if (reference.BuiltIn is { } builtIn)
         {
@@ -1122,6 +1535,31 @@ internal sealed class CompilationBuilder
             return null;
         }
 
+        if (additionalBindings is not null && reference.TypeArguments.Count == 0 && additionalBindings.TryGetValue(reference.Name, out var methodType))
+        {
+            return reference.IsArray ? TypeSymbol.MakeArray(methodType) : methodType;
+        }
+
+        if (additionalBindings is not null && reference.TypeArguments.Count > 0 &&
+            ContainsMethodTypeParameter(reference, additionalBindings.Keys))
+        {
+            var templateName = FindGenericTemplate(reference.Name, owner?.Declaration?.Namespace);
+            if (templateName is null)
+            {
+                Error(DiagnosticCodes.UndefinedType, "未定义的泛型类型 '" + reference.Name + "'。", reference.Span);
+                return null;
+            }
+
+            if (reference.TypeArguments.Count != _genericTemplates[templateName].TypeParameters.Count)
+            {
+                Error(DiagnosticCodes.TypeMismatch, "泛型类型 '" + reference.Name + "' 的类型实参数量不匹配。", reference.Span);
+                return null;
+            }
+
+            var openType = TypeSymbol.ReferenceType((reference with { IsArray = false }).DisplayName);
+            return reference.IsArray ? TypeSymbol.MakeArray(openType) : openType;
+        }
+
         var bindings = owner?.TypeBindings;
         if (bindings is not null && reference.TypeArguments.Count == 0 && bindings.TryGetValue(reference.Name, out var boundType))
         {
@@ -1129,9 +1567,11 @@ internal sealed class CompilationBuilder
             return reference.IsArray ? TypeSymbol.MakeArray(boundType) : boundType;
         }
 
+        var typeName = Compilation.QualifyTypeName(reference.Name, owner?.Declaration?.Namespace,
+            candidate => _userTypes.ContainsKey(candidate) || _genericTemplates.ContainsKey(candidate), _compilation.Imports);
         if (reference.TypeArguments.Count > 0)
         {
-            var instance = EnsureGenericInstance(reference.Name, reference.TypeArguments, bindings ?? EmptyBindings, reference.Span);
+            var instance = EnsureGenericInstance(typeName, reference.TypeArguments, bindings ?? EmptyBindings, owner?.Declaration?.Namespace, reference.Span);
             if (instance is null)
             {
                 return null;
@@ -1140,13 +1580,13 @@ internal sealed class CompilationBuilder
             return reference.IsArray ? TypeSymbol.MakeArray(instance.Type) : instance.Type;
         }
 
-        if (_genericTemplates.ContainsKey(reference.Name))
+        if (_genericTemplates.ContainsKey(typeName))
         {
             Error(DiagnosticCodes.UndefinedType, "泛型类型 '" + reference.Name + "' 需要类型实参。", reference.Span);
             return null;
         }
 
-        if (!_userTypes.TryGetValue(reference.Name, out var info))
+        if (!_userTypes.TryGetValue(typeName, out var info))
         {
             Error(DiagnosticCodes.UndefinedType, "未定义的类型 '" + reference.Name + "'。", reference.Span);
             return null;
@@ -1159,6 +1599,10 @@ internal sealed class CompilationBuilder
 
     private void AllocateLayout()
     {
+        var activeStructs = new HashSet<ClassInfo>();
+        var completedStructs = new HashSet<ClassInfo>();
+        foreach (var info in _ordered.Where(type => type.IsStruct)) LayoutStruct(info);
+
         var staticBase = 0;
         foreach (var info in _ordered)
         {
@@ -1169,15 +1613,19 @@ internal sealed class CompilationBuilder
 
             // 继承布局：派生类的字段槽位从基类实例槽位之后开始，
             // 这样基类字段在派生类实例中保持同一偏移（访问器与构造链才能正确读写）。
-            var inheritedSlots = info.BaseType?.InstanceSlotCount ?? 0;
-            var slot = inheritedSlots;
-            foreach (var field in info.DeclaredInstanceFields)
+            if (!info.IsStruct)
             {
-                field.Slot = slot;
-                slot += field.Type.SlotCount;
-            }
+                var slot = info.BaseType?.InstanceSlotCount ?? 0;
+                foreach (var field in info.DeclaredInstanceFields)
+                {
+                    field.Slot = slot;
+                    slot += field.Type.SlotCount;
+                }
 
-            info.InstanceSlotCount = slot;
+                info.InstanceSlotCount = info.IsDelegate ? 3 : slot;
+                if (info.InstanceSlotCount > ushort.MaxValue + 1)
+                    Error(DiagnosticCodes.InvalidBytecode, "实例字段槽位超过 65536。", info.Span);
+            }
 
             var staticSlot = 0;
             foreach (var field in info.StaticFields)
@@ -1189,9 +1637,39 @@ internal sealed class CompilationBuilder
             info.StaticSlotBase = staticBase;
             info.StaticSlotCount = staticSlot;
             staticBase += staticSlot;
+            if (staticBase > ushort.MaxValue + 1)
+                Error(DiagnosticCodes.InvalidBytecode, "程序静态字段槽位超过 65536。", info.Span);
         }
 
         AllocateVirtualSlots();
+
+        void LayoutStruct(ClassInfo info)
+        {
+            if (completedStructs.Contains(info)) return;
+            if (!activeStructs.Add(info))
+            {
+                Error(DiagnosticCodes.InvalidConversion, "结构体 '" + info.Name + "' 存在递归值类型布局。", info.Span);
+                return;
+            }
+
+            var slot = 0;
+            var references = new List<int>();
+            foreach (var field in info.InstanceFields)
+            {
+                if (field.Type.ClassInfo is { IsStruct: true } nested) LayoutStruct(nested);
+                field.Slot = slot;
+                references.AddRange(field.Type.ReferenceSlotOffsets.Select(offset => slot + offset));
+                slot += field.Type.SlotCount;
+            }
+
+            if (slot > byte.MaxValue)
+                Error(DiagnosticCodes.InvalidBytecode, "结构体 '" + info.Name + "' 超过 255 个槽位。", info.Span);
+            info.Type.SlotCount = Math.Max(1, slot);
+            info.InstanceSlotCount = info.Type.SlotCount;
+            info.ValueReferenceSlots = references;
+            activeStructs.Remove(info);
+            completedStructs.Add(info);
+        }
     }
 
     /// <summary>
@@ -1211,7 +1689,29 @@ internal sealed class CompilationBuilder
 
             iface.InterfaceSlotCount = slot;
             iface.InterfaceSlotOffset = offset;
+            foreach (var property in iface.Properties)
+            {
+                property.Getter = CreateAccessor(property.GetterName, property);
+                property.Setter = CreateAccessor(property.SetterName, property);
+                property.IsVirtual = true;
+            }
             offset += slot;
+        }
+
+        static MethodSymbol? CreateAccessor(string name, PropertySymbol property)
+        {
+            var iface = property.DeclaringType;
+            var contract = iface.InterfaceMethods.FirstOrDefault(method => method.Name == name);
+            if (contract is null) return null;
+            return new MethodSymbol(iface, name, contract.ReturnType, isStatic: false)
+            {
+                Parameters = contract.Parameters,
+                IsAccessor = true,
+                AccessorFor = property,
+                IsVirtual = true,
+                VirtualSlot = iface.InterfaceSlotOffset + contract.VirtualSlot,
+                Span = property.Span,
+            };
         }
     }
 
@@ -1238,7 +1738,7 @@ internal sealed class CompilationBuilder
                 MethodSymbol? baseMethod = null;
                 for (var baseType = info.BaseType; baseType != null; baseType = baseType.BaseType)
                 {
-                    baseMethod = baseType.FindDeclaredMethod(method.Name);
+                    baseMethod = baseType.FindDeclaredMethods(method.Name).FirstOrDefault(candidate => SameParameterTypes(candidate.Parameters, method.Parameters));
                     if (baseMethod != null)
                     {
                         break;
@@ -1315,7 +1815,7 @@ internal sealed class CompilationBuilder
             {
                 foreach (var contract in iface.InterfaceMethods)
                 {
-                    var implementation = info.FindMethodInHierarchy(contract.Name);
+                    var implementation = info.FindMethodsInHierarchy(contract.Name).FirstOrDefault(candidate => SameParameterTypes(candidate.Parameters, contract.Parameters));
                     if (implementation is null)
                     {
                         Error(
@@ -1353,14 +1853,19 @@ internal sealed class CompilationBuilder
 
     private static bool MatchesSignature(MethodSymbol method, TypeSymbol returnType, IReadOnlyList<ParameterSymbol> parameters)
     {
-        if (!ReferenceEquals(method.ReturnType, returnType) || method.Parameters.Count != parameters.Count)
+        return ReferenceEquals(method.ReturnType, returnType) && SameParameterTypes(method.Parameters, parameters);
+    }
+
+    private static bool SameParameterTypes(IReadOnlyList<ParameterSymbol> left, IReadOnlyList<ParameterSymbol> right)
+    {
+        if (left.Count != right.Count)
         {
             return false;
         }
 
-        for (var i = 0; i < parameters.Count; i++)
+        for (var i = 0; i < right.Count; i++)
         {
-            if (!ReferenceEquals(method.Parameters[i].Type, parameters[i].Type))
+            if (!ReferenceEquals(left[i].Type, right[i].Type))
             {
                 return false;
             }
@@ -1379,4 +1884,37 @@ internal sealed class CompilationBuilder
             }
         }
     }
+
+    private void ValidateGenericTypeConstraints()
+    {
+        foreach (var type in _ordered.ToArray())
+        {
+            if (type.Declaration is not { } declaration) continue;
+            foreach (var constraint in declaration.TypeConstraints)
+            {
+                if (!type.TypeBindings.TryGetValue(constraint.ParameterName, out var argument))
+                {
+                    Error(DiagnosticCodes.UndefinedType, "未知类型参数 '" + constraint.ParameterName + "'。", constraint.Span);
+                    continue;
+                }
+
+                var requiredType = constraint.RequiredType is { } required
+                    ? ResolveGenericArgument(required, type.TypeBindings, declaration.Namespace) : null;
+                if (!SatisfiesConstraint(argument, constraint.Kind, requiredType))
+                {
+                    Error(DiagnosticCodes.TypeMismatch, "类型 '" + argument.Name + "' 不满足 '" + constraint.ParameterName + "' 的泛型约束。", constraint.Span);
+                }
+            }
+        }
+    }
+
+    internal static bool SatisfiesConstraint(TypeSymbol argument, GenericConstraintKind kind, TypeSymbol? requiredType) => kind switch
+    {
+        GenericConstraintKind.ReferenceType => argument.IsReferenceLike,
+        GenericConstraintKind.ValueType => argument.IsNullablePrimitive && !argument.IsErrorType(),
+        GenericConstraintKind.BaseType => requiredType is not null && requiredType.IsAssignableFrom(argument),
+        GenericConstraintKind.Constructor => argument.IsNullablePrimitive || argument.ClassInfo is { IsInterface: false } info &&
+            info.FindConstructors().Any(constructor => constructor.Parameters.Count == 0),
+        _ => false,
+    };
 }

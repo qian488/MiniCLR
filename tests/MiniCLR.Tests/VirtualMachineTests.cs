@@ -9,6 +9,51 @@ namespace MiniCLR.Tests;
 public class VirtualMachineTests
 {
     [Test]
+    public void ShortCircuitOperatorsLeaveOneResultAndOnlyEvaluateTheRequiredBranch()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            bool trace() { print("called"); return true; }
+            string right() { print("right"); return "fallback"; }
+            bool no = false;
+            bool yes = true;
+            string missing = null;
+            string present = "present";
+            print(no && trace(), yes || trace(), no || trace());
+            for (int i = 0; i < 100; i++) { string s = missing ?? "x"; }
+            print(present ?? right());
+            print(missing ?? right());
+            print(null ?? 2.5);
+            """));
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(image, new VirtualMachineOptions { Output = output, MaxStackSlots = 32 });
+        var result = vm.Run();
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("calledfalsetruetruepresentrightfallback2.5"));
+    }
+
+    [Test]
+    public void AssertEvaluatesConditionAndThrowsThroughFinallyOnFailure()
+    {
+        var output = TestHost.Run("""
+            assert(true);
+            try {
+                try { assert(false); } finally { print("finally:"); }
+            } catch (exception e) { print(e.Message); }
+            """);
+        Assert.That(output, Does.StartWith("finally:").And.Contain("AssertionException"));
+    }
+
+    [Test]
+    public void ConstantIntegerDivisionMatchesRuntimeAtMinimumValue()
+    {
+        var output = TestHost.Run("""
+            int minimum = -2147483647 - 1;
+            print((-2147483647 - 1) / -1, ",", (-2147483647 - 1) % -1, ",", minimum / -1, ",", minimum % -1);
+            """);
+        Assert.That(output, Is.EqualTo("-2147483648,0,-2147483648,0"));
+    }
+
+    [Test]
     public void ReadmeExamplePrints80()
     {
         var output = TestHost.Run("""
@@ -297,19 +342,32 @@ public class VirtualMachineTests
     }
 
     [Test]
-    public void StaticInitializerFailureStopsProgramStartup()
+    public void FailedStaticInitializerIsLazyAndCachedPerType()
     {
-        var (vm, output, result) = TestHost.RunWithVm("""
-            class M { static int Zero = 0; static int Value = 1 / Zero; }
-            print(99);
-            """);
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            class M {
+                static int Zero = 0;
+                static int Start() { print("init"); return 1 / Zero; }
+                static int Value = Start();
+            }
+            print("entry");
+            print(M.Value);
+            """));
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(image, new VirtualMachineOptions { Output = output });
+
+        var result = vm.Run();
 
         Assert.That(result.Success, Is.False);
-        Assert.That(output, Is.Empty);
-        Assert.That(result.Diagnostics, Has.Count.EqualTo(1));
-        Assert.That(vm.Run(), Is.SameAs(result));
+        Assert.That(output.ToString(), Is.EqualTo("entryinit"));
         Assert.That(vm.Resume(), Is.SameAs(result));
-        Assert.That(vm.InstructionCount, Is.EqualTo(result.InstructionsExecuted));
+
+        vm.CollectGarbage();
+        var retry = vm.Run();
+        Assert.That(retry.Success, Is.False);
+        Assert.That(retry.ErrorMessage, Is.EqualTo(result.ErrorMessage));
+        Assert.That(retry.Diagnostics[0].Span, Is.EqualTo(result.Diagnostics[0].Span));
+        Assert.That(output.ToString(), Is.EqualTo("entryinitentry"));
     }
 
     [Test]
@@ -326,13 +384,193 @@ public class VirtualMachineTests
 
         Assert.That(paused.Success, Is.True, paused.ErrorMessage);
         Assert.That(vm.Statics.Get(0), Is.EqualTo(7));
-        Assert.That(vm.CallStack.Count, Is.EqualTo(1));
+        Assert.That(vm.CallStack.Count, Is.EqualTo(2));
         Assert.That(output.ToString(), Is.Empty);
 
         var resumed = vm.Resume();
 
         Assert.That(resumed.Success, Is.True, resumed.ErrorMessage);
         Assert.That(output.ToString(), Is.EqualTo("7"));
+    }
+
+    [Test]
+    public void UnusedStaticInitializerDoesNotExecute()
+    {
+        var output = TestHost.Run("""
+            class M { static int Zero = 0; static int Value = 1 / Zero; }
+            print(99);
+            """);
+
+        Assert.That(output, Is.EqualTo("99"));
+    }
+
+    [Test]
+    public void StaticInitializersRunOnceOnFirstAccessIncludingBaseTypes()
+    {
+        var output = TestHost.Run("""
+            class Base {
+                static int Initialize() { print("base"); return 1; }
+                static int Value = Initialize();
+            }
+            class Derived extends Base {
+                static int Initialize() { print("derived"); return 2; }
+                static int Other = Initialize();
+                static int Read() { return Other; }
+            }
+            print("start");
+            print(Derived.Read());
+            print(Derived.Other);
+            Derived value = new Derived();
+            print(Base.Value);
+            """);
+
+        Assert.That(output, Is.EqualTo("startbasederived221"));
+    }
+
+    [Test]
+    public void ReentrantTypeInitializationIsGuarded()
+    {
+        var output = TestHost.Run("""
+            class A {
+                static int One = B.Two + 1;
+            }
+            class B {
+                static int Two = A.One + 2;
+            }
+            print(A.One);
+            print(B.Two);
+            """);
+
+        Assert.That(output, Is.EqualTo("32"));
+    }
+
+    [Test]
+    public void StaticInitializerExceptionCanBeCaughtDuringFirstAccess()
+    {
+        var output = TestHost.Run("""
+            class M {
+                static int Start() { print("init"); throw new exception("bad"); }
+                static int Value = Start();
+            }
+            try { print(M.Value); }
+            catch (exception e) { print(e.Message); }
+            finally { print("finally"); }
+            try { print(M.Value); }
+            catch (exception e) { print(e.Message); }
+            """);
+
+        Assert.That(output, Is.EqualTo("initbadfinallybad"));
+    }
+
+    [Test]
+    public void LazyInitializerKeepsAlreadyEvaluatedArgumentsAlive()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            class Box { int Value; Box(int value) { Value = value; } }
+            class M {
+                static int Initialize() {
+                    for (int i = 0; i < 100; i++) { string discard = "junk" + i; }
+                    return 9;
+                }
+                static int Other = Initialize();
+                static int Read(Box box) { return box.Value + Other; }
+            }
+            print(M.Read(new Box(42)));
+            """));
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(image, new VirtualMachineOptions
+        {
+            Output = output,
+            GcThresholdSlots = 12,
+        });
+
+        var result = vm.Run();
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("51"));
+        Assert.That(result.CollectionCount, Is.GreaterThan(0));
+    }
+
+    [Test]
+    public void StaticWriteTriggersInitializationBeforeUpdatingField()
+    {
+        var output = TestHost.Run("""
+            class M {
+                static int Init() { print("init"); return 5; }
+                static int Value = Init();
+            }
+            M.Value = 9;
+            print(M.Value);
+            """);
+
+        Assert.That(output, Is.EqualTo("init9"));
+    }
+
+    [Test]
+    public void DelegateKeepsVirtualReceiverAliveThroughCollections()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            delegate int Reader(int offset);
+            class Base { virtual int Read(int offset) { return offset; } }
+            class Derived extends Base {
+                int Value;
+                Derived(int value) { Value = value; }
+                override int Read(int offset) { return Value + offset; }
+            }
+            Base target = new Derived(40);
+            Reader callback = target.Read;
+            target = null;
+            for (int i = 0; i < 100; i++) { string discard = "junk" + i; }
+            print(callback(2));
+            object boxed = callback;
+            print(boxed is Reader);
+            """));
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(image, new VirtualMachineOptions
+        {
+            Output = output,
+            GcThresholdSlots = 14,
+        });
+
+        var result = vm.Run();
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("42true"));
+        Assert.That(result.CollectionCount, Is.GreaterThan(0));
+    }
+
+    [Test]
+    public void StaticDelegateInitializesOwnerOnInvocationAndPreservesWideArguments()
+    {
+        var output = TestHost.Run("""
+            delegate float Scale(float number, int count);
+            class M {
+                static int Init() { print("init"); return 2; }
+                static int Offset = Init();
+                static float Add(float number, int count) { return number + count + Offset; }
+            }
+            Scale first = M.Add;
+            Scale second = M.Add;
+            print(first == second);
+            print(first(1.5, 4));
+            """);
+
+        Assert.That(output, Is.EqualTo("trueinit7.5"));
+    }
+
+    [Test]
+    public void NullDelegateInvocationRunsFinallyBeforeOuterCatch()
+    {
+        var output = TestHost.Run("""
+            delegate int Reader();
+            Reader callback = null;
+            try {
+                try { print(callback()); }
+                finally { print("finally"); }
+            } catch (exception e) { print("catch"); }
+            """);
+
+        Assert.That(output, Is.EqualTo("finallycatch"));
     }
 
     [Test]
@@ -528,11 +766,10 @@ public class VirtualMachineTests
         Assert.That(result.Success, Is.False);
         Assert.That(result.Diagnostics[0].Message, Does.Contain("original"));
         Assert.That(result.Diagnostics[0].Span.StartLine, Is.EqualTo(3));
+        Assert.That(result.Diagnostics[0].Span.StartColumn, Is.EqualTo(15));
         Assert.That(result.ErrorMessage, Does.Contain("original"));
         var trace = result.Diagnostics.Single(d => d.Severity == DiagnosticSeverity.Info);
         Assert.That(trace.Message, Does.Contain("M.Fail:3").And.Contain("<main>:8"));
-        var stackInfo = result.Diagnostics.Single(d => d.Severity == DiagnosticSeverity.Info);
-        Assert.That(stackInfo.Message, Does.Contain("Fail:3").And.Contain("<main>:8"));
     }
 
     [Test]
@@ -692,6 +929,7 @@ public class VirtualMachineTests
 
         Assert.That(result.Success, Is.False);
         Assert.That(result.Diagnostics[0].Span.StartLine, Is.EqualTo(5), "应指向 divide 中的 a/b 所在行");
+        Assert.That(result.Diagnostics[0].Span.StartColumn, Is.EqualTo(9), "应指向该缩进后的声明语句");
     }
 
     [Test]
@@ -767,6 +1005,108 @@ public class VirtualMachineTests
         Assert.That(result.Success, Is.True, result.ErrorMessage);
         Assert.That(result.PeakStackSlots, Is.EqualTo(302));
         Assert.That(output.ToString(), Is.EqualTo("299"));
+    }
+
+    [Test]
+    public void CompiledMethodsExposeExactReferenceRootSlots()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            class Box { }
+            class M {
+                static void Read(Box box, int count) {
+                    Box local = box;
+                    int number = count;
+                    print(local is Box);
+                    print(number);
+                }
+            }
+            M.Read(new Box(), 7);
+            """));
+        var method = image.Methods.Single(m => m.Name == "M.Read");
+
+        Assert.That(method.ReferenceSlots, Is.EqualTo(new[] { 0, 2 }));
+    }
+
+    [Test]
+    public void StaticReferenceRootMapExcludesPrimitiveFields()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            class M {
+                static int Number = 1;
+                static string Text = "root";
+            }
+            print(M.Text);
+            """));
+
+        Assert.That(image.StaticReferenceSlots, Is.Not.Empty);
+        Assert.That(image.StaticReferenceSlots, Is.EqualTo(new[] { 1 }));
+    }
+
+    [Test]
+    public void GarbageRootsDoNotTreatPrimitiveLocalsAsObjectHandles()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            class Box { }
+            class M {
+                static void Read(Box box, int count) {
+                    Box local = box;
+                    int number = count;
+                    print(local is Box);
+                }
+            }
+            M.Read(new Box(), 1);
+            """));
+        VirtualMachine? vm = null;
+        vm = new VirtualMachine(image, new VirtualMachineOptions { Output = TextWriter.Null });
+        int[]? roots = null;
+        vm.SetDebugHook((machine, _, instruction) =>
+        {
+            if (instruction.OpCode == OpCode.Ret)
+            {
+                roots = machine.EnumerateRoots().ToArray();
+                return DebugHookResult.PauseBefore;
+            }
+
+            return DebugHookResult.Continue;
+        });
+
+        var paused = vm.Run();
+
+        Assert.That(paused.Success, Is.True, paused.ErrorMessage);
+        Assert.That(roots, Is.Not.Null);
+        Assert.That(roots!.Count(value => value == 1), Is.EqualTo(2));
+    }
+
+    [Test]
+    public void GarbageRootsDoNotTreatPrimitiveEvaluationValuesAsObjectHandles()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            class M { static void Consume(int n) { print(n); } }
+            M.Consume(1);
+            """));
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(image, new VirtualMachineOptions { Output = output });
+        var unrelated = vm.Memory.NewObject(-1, 0);
+        Assert.That(unrelated.Index, Is.EqualTo(1));
+
+        var observedCall = false;
+        vm.SetDebugHook((machine, frame, instruction) =>
+        {
+            if (frame.Method.Name == "<main>" && instruction.OpCode == OpCode.Call)
+            {
+                observedCall = true;
+                machine.CollectGarbage();
+            }
+
+            return DebugHookResult.Continue;
+        });
+
+        var result = vm.Run();
+
+        Assert.That(observedCall, Is.True);
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(vm.Memory.Heap.IsAlive(unrelated), Is.False);
+        Assert.That(output.ToString(), Is.EqualTo("1"));
     }
 
     [Test]

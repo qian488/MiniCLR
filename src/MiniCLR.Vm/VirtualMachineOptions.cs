@@ -22,6 +22,9 @@ public sealed record VirtualMachineOptions
 
     /// <summary>是否输出每条指令的执行轨迹（调试用；正式运行请保持关闭）。</summary>
     public bool Trace { get; init; }
+
+    /// <summary>启用标量静态方法的 CLR JIT 后端。其他字节码继续解释执行。</summary>
+    public bool EnableJit { get; init; } = true;
 }
 
 /// <summary>调试钩子的返回值：是否暂停，以及暂停后恢复执行时本指令是否需要重新取指。</summary>
@@ -48,6 +51,9 @@ public sealed class ExecutionResult
 
     /// <summary>执行的指令数。</summary>
     public required long InstructionsExecuted { get; init; }
+
+    /// <summary>通过 CLR JIT 后端完成的方法调用次数。</summary>
+    public long JitCalls { get; init; }
 
     /// <summary>实际耗时（毫秒）。</summary>
     public required long ElapsedMilliseconds { get; init; }
@@ -85,6 +91,12 @@ public sealed class ExecutableImage
 
     /// <summary>静态字段总槽数。</summary>
     public required int StaticSlotCount { get; init; }
+
+    /// <summary>静态存储中保存托管引用的全局槽位号（精确 GC 根图）。</summary>
+    public IReadOnlyList<int> StaticReferenceSlots { get; init; } = Array.Empty<int>();
+
+    /// <summary>映像是否包含完整的帧与静态引用根图。旧版手工构造映像保持保守扫描。</summary>
+    public bool HasExactReferenceMaps { get; init; }
 
     /// <summary>object 类型索引。</summary>
     public required int ObjectTypeIndex { get; init; }

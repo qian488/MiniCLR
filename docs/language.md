@@ -1,11 +1,11 @@
 # MiniCLR 语言参考
 
-MiniCLR 是 C# 的**小子集**：保留类、方法、字段、属性、继承、接口、数组、异常等核心概念，
-并支持类级简单泛型（编译期单态化）；去掉了泛型方法 / 泛型接口、委托、LINQ、`struct`、异步、命名空间等复杂特性。
+MiniCLR 实现一套 C# 风格的静态类型语言，包含类、继承、接口、值类型、委托、泛型、数组与异常处理。
+泛型以编译期单态化实现，各项语言规则与支持范围如下。
 
 ## 1. 程序结构
 
-一个 `.mc` 文件由**类型声明**与**顶层语句**组成：
+一个 `.mc` 文件可包含类型声明、命名空间、顶层函数和顶层语句。
 
 ```
 // 顶层语句是程序入口，按书写顺序执行
@@ -21,6 +21,20 @@ class Player
 顶层语句被编译器包装成一个隐式入口方法 `$main`。变量可以在顶层语句中直接声明，
 这些变量属于 `$main` 的局部变量。
 
+顶层函数作为编译器生成的静态方法，可以互相调用或递归。
+
+```csharp
+int Add(int a, int b) { return a + b; }
+print(Add(2, 3));
+
+namespace Library.Tools {
+    class Calculator { static int Read() { return 9; } }
+}
+print(Library.Tools.Calculator.Read());
+```
+
+命名空间支持嵌套。文件级 `using Library.Tools;` 将该命名空间导入类型查找，限定名称也可直接引用类型。
+
 ## 2. 词法
 
 | 类别 | 内容 |
@@ -29,10 +43,11 @@ class Player
 | 整数 | `42`、`0`（32 位有符号） |
 | 浮点 | `3.5`、`0.25`（64 位双精度，统一用 `float` 关键字） |
 | 字符串 | `"hello"`，支持 `\n` `\t` `\\` `\"` `\'` `\0` |
+| 插值 / 逐字字符串 | `$"value={x}"`、`@"C:\work"` |
 | 字符 | `'A'`、`'\n'` |
 | 布尔 | `true`、`false` |
 | 空引用 | `null` |
-| 关键字 | `class interface extends implements public private protected static const void bool int float string char new this base if else while for foreach in return break continue switch case default virtual override is as throw try catch finally params` |
+| 关键字 | `class interface struct enum delegate namespace using extends implements public private protected static const void bool int float string char new this base if else while for foreach in return break continue switch case default virtual override is as throw try catch finally params` |
 
 ## 3. 类型
 
@@ -46,6 +61,9 @@ class Player
 | `T[]` | 数组 | 1 |
 | 类 / 接口 | 引用类型 | 1 |
 | `Box<T>` | 泛型类（编译期按类型实参单态化为独立类型） | 1 |
+| `enum` | 具有独立编译类型的 32 位枚举值 | 1 |
+| `struct` | 连续存放各字段的值类型 | 按布局决定 |
+| `delegate` | 具名调用签名的托管引用 | 1 |
 
 `float` 占两个槽位是运行时的真实布局细节：求值栈是 4 字节槽数组，双精度需要两槽。
 
@@ -63,7 +81,8 @@ class Player
 | 6 | `==` `!=` |
 | 7 | `&&` `\|\|` |
 | 8 | `??` |
-| 9 | 赋值 `=` `+=` `-=` `*=` `/=`（右结合） |
+| 9 | 三元 `?:`（右结合） |
+| 10 | 赋值 `=` `+=` `-=` `*=` `/=`（右结合） |
 
 语义要点：
 
@@ -71,7 +90,7 @@ class Player
 - **混合算术**：`int` 与 `float` 运算时自动提升为 `float`。
 - **`+` 重载**：任一侧为 `string` 时执行字符串拼接（与 C# 一致）。
 - **`==` / `!=`**：值类型比较值；引用类型比较引用；与 `null` 比较是引用检查。
-- **三元运算符 `?:`** 不支持，会给出明确诊断，请改用 `if / else`。
+- **三元运算符 `?:`** 要求布尔条件，仅执行选中的分支。两个分支必须有兼容的值类型或引用类型。
 
 ## 5. 语句
 
@@ -110,7 +129,7 @@ finally { ... }
 
 `switch` 规则：
 
-- 选择值类型可以是 `int`、`char`、`bool`、`string`；`char` 会提升为对应的整数码点。
+- 选择值类型可以是 `int`、`char`、`bool`、`string` 或枚举。
 - `case` 标签必须是编译期常量；重复标签报 `MC2017`（控制流诊断）。
 - 每个分支必须以 `break` / `continue` / `return` / `throw` 等方式结束，**不允许贯穿到下一个分支**
   （空分支或仅含共享标签的分支除外）。
@@ -154,7 +173,7 @@ class Player
 
 规则：
 
-- 字段初始化器由编译器合成的 `$init` 方法执行，构造函数会先调用 `$init`。
+- 类构造函数完成基类构造后，通过编译器合成的 `$init` 执行字段初始化器，再进入自身的构造函数体。
 - 未书写构造函数时，编译器生成默认构造函数。
 - 基类构造函数需要参数时，派生类构造函数首语句必须调用 `base(...)`
   （也可写作 `Derived(...) : base(...) { ... }`）。
@@ -163,6 +182,9 @@ class Player
   - 调用 `Log("x")` 或 `Log("x", 1, 2, 3)` 时，编译器会把实参打包成新数组；
   - 也可以直接传入已有的同类型数组（普通形式，不复制）；
   - `params` 只能出现在最后一个参数，且必须为数组类型，否则报诊断。
+- 同名方法及构造函数可按不同参数类型声明。调用优先选择匹配的具体签名，无法唯一匹配时报告诊断。
+- 类构造函数可用 `: this(args)` 将同一对象交给当前类的另一个构造函数。整条调用链只执行一次基类构造和字段初始化，编译器会拒绝循环调用。
+- 类型在首次访问静态成员或创建实例时初始化。初始化失败后，后续访问仍会传播缓存的异常。
 
 ## 7. 继承与虚方法
 
@@ -211,7 +233,7 @@ print(shape.Area());   // 9
 ```
 
 实现接口的类必须提供接口中所有方法的实现，否则报 `MC2021`。
-通过接口类型调用是虚分派。
+通过接口类型调用是虚分派，接口属性的 `get`、`set` 也通过对应的访问器槽分派。
 
 ## 9. 数组
 
@@ -245,6 +267,9 @@ print(numbers.Length);
 
 字符串拼接：`"a" + 1 + "b"` → `"a1b"`。拼接由 `$string_format` 指令完成，
 各操作数先被转换为字符串（`$format_int` / `$format_float` / `$format_bool` / `$format_ref`）。
+
+插值字符串 `$"x={x}, result={x > 0 ? 1 : 0}"` 按源码顺序求值嵌入表达式，`{{` 和 `}}` 表示字面花括号。
+逐字字符串 `@"C:\work"` 保留反斜杠和换行，内部引号写为 `""`。
 
 ## 11. 内建函数
 
@@ -281,7 +306,7 @@ finally
 `DivideByZeroException`、`StackOverflowException`、`InvalidCastException`、`AssertionException`。
 用户可以用 `throw new exception("消息")` 抛出异常，`catch (exception e)` 中通过 `e.Message` 读取消息。
 
-## 13. 泛型（类级单态化）
+## 13. 泛型（编译期单态化）
 
 ```csharp
 class Box<T>
@@ -305,15 +330,63 @@ Box<Box<int>> nested = new Box<Box<int>>(new Box<int>(5));
   （名字形如 `Box<int>`），走完整的声明、字段布局、方法绑定与字节码生成流程，
   运行时不需要泛型元数据。
 - 模板本身不产生可执行类型；缺少类型实参报 `MC2003`，实参个数与模板不匹配报 `MC2005`。
-- **不支持**：泛型方法（`T Foo<T>(...)`）、泛型接口 / 委托、泛型约束（`where`）、协变逆变。
-  代码中若出现这些写法不会被静默接受。
+- 泛型接口可由具体类实现，普通泛型方法可指定实参或从调用参数推断类型参数。
+- 类和方法支持 `where T : class`、`where T : struct`、基类或接口类型约束及 `new()` 约束。
+- 泛型结构体、接口和委托也按类型实参生成具体类型。
+- 泛型接口可使用 `out` 声明协变和 `in` 声明逆变，例如 `interface IRead<out T> { T Read(); }`。变异转换适用于引用类型实参，并用于接口成员调用和运行时 `is`、`as` 与显式转换。精确接口优先，多条兼容路径按声明顺序选择。
 
-## 14. 不支持的特性
+```csharp
+interface IReader<T> { T Read(); }
+class Reader implements IReader<int> { int Read() { return 7; } }
+class Utility {
+    static T Identity<T>(T value) { return value; }
+}
+IReader<int> reader = new Reader();
+print(Utility.Identity(reader.Read()));
+```
 
-以下特性**明确报错**（不会静默忽略）：
+## 14. 枚举和结构体
 
-- 三元运算符 `?:`
-- 顶层函数（全局函数）
-- `struct` / 枚举 / 泛型方法 / 泛型接口 / 泛型约束 / 委托 / lambda / LINQ / 命名空间 / `using`
-- 方法重载（同名方法 `MC2004`）
-- 字符串插值 `$"..."`、逐字字符串 `@"..."`
+```csharp
+enum State { Idle, Running = 3, Stopped }
+print((int)State.Stopped); // 4
+
+struct Point {
+    int x = 1;
+    float y;
+    Point(float height) { y = height; }
+}
+Point first = new Point(3.5) { x = 2 };
+Point second = first;
+second.x = 8;
+print(first.x); // 2
+```
+
+枚举成员可使用整数常量表达式赋值，后续省略的值自动递增。枚举以独立类型检查、一个整数槽存储。
+结构体按连续槽布局保存字段，最多占用 255 槽。赋值、参数、返回值与数组元素均按值复制，嵌套字段中的引用也参与精确 GC。
+显式构造函数按重载规则选择，字段声明初始化器按声明顺序在构造函数体前执行，`{ x = 2 }` 这样的字段赋值在构造函数返回后执行。
+没有显式构造函数时，`new Point()` 会运行字段声明初始化器，也可使用位置参数按声明顺序提供全部字段。
+未初始化的局部变量、数组元素，以及只声明有参构造函数时的 `new Point()`，使用字段零值。
+结构体可声明静态字段、方法和属性。初次访问静态成员或执行显式构造函数时，虚拟机按声明顺序初始化静态字段和自动属性。
+
+## 15. 委托和 lambda
+
+```csharp
+delegate T Operation<T>(T value);
+int Double(int value) { return value * 2; }
+Operation<int> first = Double;
+Operation<int> second = value => value + 1;
+Operation<int> both = first + second;
+print(both(5));           // 6
+both -= second;
+print(both.Invoke(5));    // 10
+```
+
+委托创建时绑定目标方法及接收者，通过 `()` 或 `Invoke` 调用。方法组签名须与委托匹配，lambda 由委托提供参数和返回类型。
+使用委托类型的参数可以直接接收 lambda，例如 `Apply(value => value * 2)`。
+同一委托类型可以用 `+` 或 `+=` 按从左到右的顺序组合。调用时依次传入同一组实参，并返回最后一个目标的结果。
+目标抛出异常时，后续目标停止执行。`-` 和 `-=` 从左侧移除最后一个连续匹配的调用序列，移除后为空则返回 `null`。
+相等比较检查委托类型及按顺序排列的目标方法和接收者。
+泛型委托可用 `out` 和 `in` 声明引用类型实参的协变和逆变。例如 `delegate R Mapper<in T, out R>(T value);`
+允许接受更宽输入或返回更窄结果的闭合委托赋给兼容类型，运行时转换使用相同规则。
+所有实现范围以 [known-issues.md](known-issues.md) 为准。

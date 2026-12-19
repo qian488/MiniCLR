@@ -202,13 +202,14 @@ public class DebuggerTests
         using var output = new StringWriter();
         var (session, vm) = CreateSession("""
             class Texts { static string Saved = "static"; }
+            string alias = Texts.Saved;
             string discard = "discard";
             string local = "local";
             discard = null;
             print(Texts.Saved);
             print(local);
             """, output);
-        session.AddBreakpoint("<main>", 5);
+        session.AddBreakpoint("<main>", 6);
 
         var paused = vm.Run();
         Assert.That(paused.Success, Is.True, paused.ErrorMessage);

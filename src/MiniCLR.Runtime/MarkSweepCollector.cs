@@ -77,13 +77,24 @@ public sealed class MarkSweepCollector
         {
             if (layout is { IsArray: true })
             {
-                if (layout.ArrayElementIsReference)
+                var offsets = layout.ArrayElementReferenceSlots;
+                if (offsets.Length > 0 || layout.ArrayElementIsReference)
                 {
                     var stride = layout.ArrayElementSlotCount;
                     var length = Math.Min(slots[HeapLayout.AuxSlot], data.Length / stride);
                     for (var i = 0; i < length; i++)
                     {
-                        EnqueueIfUnmarked(heap, pending, data[i * stride]);
+                        var start = i * stride;
+                        if (offsets.Length == 0)
+                        {
+                            EnqueueIfUnmarked(heap, pending, data[start]);
+                            continue;
+                        }
+
+                        foreach (var offset in offsets)
+                        {
+                            EnqueueIfUnmarked(heap, pending, data[start + offset]);
+                        }
                     }
                 }
             }

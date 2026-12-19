@@ -26,20 +26,45 @@ public sealed partial class VirtualMachine
 
             var instruction = instructions[pc];
             frame.Pc = pc + 1;
-            _instructionCount++;
 
             // 取指时记录源码位置：异常传播会弹出调用栈，构造诊断时无法再取当前帧。
             if (instruction.SourceLine > 0)
             {
                 _lastInstructionSourceLine = instruction.SourceLine;
+                _lastInstructionSourceColumn = instruction.SourceColumn;
             }
 
-            if (trace)
+            // 在实际执行首次访问指令之前运行所需的类型初始化器。
+            // 触发指令尚未执行，因此暂停或返回时保留其原始求值栈。
+            if (instruction.OpCode is OpCode.LdSfld or OpCode.StSfld or OpCode.Call or OpCode.NewObj or OpCode.NewValue or OpCode.InvokeDelegate)
+            {
+                try
+                {
+                    if (!EnsureInstructionTypeInitialized(instruction))
+                    {
+                        continue;
+                    }
+                }
+                catch (VmRuntimeException ex)
+                {
+                    ThrowException(CreateException(ex.Kind, ex.Message), _lastInstructionSourceLine, _lastInstructionSourceColumn);
+                    MaybeCollect();
+                    continue;
+                }
+            }
+
+            var continuingDelegate = instruction.OpCode == OpCode.InvokeDelegate && frame.PendingDelegateInvocation is { IsContinuation: true };
+            if (!continuingDelegate)
+            {
+                _instructionCount++;
+            }
+
+            if (trace && !continuingDelegate)
             {
                 _options.Output.WriteLine("[trace] #" + _instructionCount + " " + frame.Method.Name + " pc=" + pc + " " + instruction.OpCode + " " + instruction.Operand + " sp=" + _sp);
             }
 
-            var debugAction = _debugHook?.Invoke(this, frame, instruction) ?? DebugHookResult.Continue;
+            var debugAction = continuingDelegate ? DebugHookResult.Continue : _debugHook?.Invoke(this, frame, instruction) ?? DebugHookResult.Continue;
             if (debugAction == DebugHookResult.PauseBefore)
             {
                 frame.Pc = pc;
@@ -58,7 +83,7 @@ public sealed partial class VirtualMachine
             }
             catch (VmRuntimeException ex) when (ex.Kind != RuntimeExceptionKind.StackOverflow || _callStack.Count > 0)
             {
-                ThrowException(CreateException(ex.Kind, ex.Message), _lastInstructionSourceLine);
+                ThrowException(CreateException(ex.Kind, ex.Message), _lastInstructionSourceLine, _lastInstructionSourceColumn);
                 MaybeCollect();
             }
 
@@ -114,12 +139,13 @@ public sealed partial class VirtualMachine
                     var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
                     if (width == 1)
                     {
-                        PushSlot(_stack[address]);
+                        PushSlot(_stack[address], _stackReferences[address]);
                         return;
                     }
 
                     EnsureStack(width);
                     Array.Copy(_stack, address, _stack, _sp, width);
+                    Array.Copy(_stackReferences, address, _stackReferences, _sp, width);
                     _sp += width;
                     UpdatePeakStackDepth();
                     return;
@@ -131,26 +157,30 @@ public sealed partial class VirtualMachine
                     var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
                     if (width == 1)
                     {
-                        _stack[address] = PopSlot();
+                        CopySlot(--_sp, address);
                         return;
                     }
 
                     var valueStart = _sp - width;
                     Array.Copy(_stack, valueStart, _stack, address, width);
+                    Array.Copy(_stackReferences, valueStart, _stackReferences, address, width);
                     _sp = valueStart;
                     return;
                 }
 
             case OpCode.LdArg:
-                PushSlot(_stack[frame.SlotBase + instruction.Operand]);
-                return;
+                {
+                    var address = frame.SlotBase + instruction.Operand;
+                    PushSlot(_stack[address], _stackReferences[address]);
+                    return;
+                }
 
             case OpCode.StArg:
-                _stack[frame.SlotBase + instruction.Operand] = PopSlot();
+                CopySlot(--_sp, frame.SlotBase + instruction.Operand);
                 return;
 
             case OpCode.LdThis:
-                PushSlot(_stack[frame.SlotBase]);
+                PushSlot(_stack[frame.SlotBase], isReference: true);
                 return;
 
             // ---------------------------------------------------------------- 字段 ----------------------------------------------------------------
@@ -160,9 +190,11 @@ public sealed partial class VirtualMachine
                     var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
                     var receiver = PopRef();
                     CheckNonNull(receiver);
+                    var referenceSlots = GetFieldReferenceSlots(receiver);
                     for (var i = 0; i < width; i++)
                     {
-                        PushSlot(_memory.Heap.GetSlot(receiver, offset + i));
+                        PushSlot(_memory.Heap.GetSlot(receiver, offset + i),
+                            referenceSlots.Contains(offset - HeapLayout.HeaderSlots + i));
                     }
 
                     return;
@@ -190,7 +222,8 @@ public sealed partial class VirtualMachine
                     var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
                     for (var i = 0; i < width; i++)
                     {
-                        PushSlot(_statics.Get(slot + i));
+                        PushSlot(_statics.Get(slot + i), (uint)(slot + i) < (uint)_staticSlotReferences.Length &&
+                            _staticSlotReferences[slot + i]);
                     }
 
                     return;
@@ -217,7 +250,7 @@ public sealed partial class VirtualMachine
                     var start = _sp - slots;
                     for (var i = 0; i < slots; i++)
                     {
-                        PushSlot(_stack[start + i]);
+                        PushSlot(_stack[start + i], _stackReferences[start + i]);
                     }
 
                     return;
@@ -226,10 +259,8 @@ public sealed partial class VirtualMachine
             case OpCode.Dup2:
                 {
                     var start = _sp - 2;
-                    var first = _stack[start];
-                    var second = _stack[start + 1];
-                    PushSlot(first);
-                    PushSlot(second);
+                    PushSlot(_stack[start], _stackReferences[start]);
+                    PushSlot(_stack[start + 1], _stackReferences[start + 1]);
                     return;
                 }
 
@@ -302,26 +333,28 @@ public sealed partial class VirtualMachine
 
             case OpCode.LdElem:
                 {
-                    // 操作数 = 元素槽数（float 为 2）。
                     var index = PopSlot();
                     var array = PopRef();
-                    PushElement(array, index, Math.Max(1, instruction.Operand));
+                    PushElement(array, index, 0, Math.Max(1, instruction.Operand));
                     return;
                 }
             case OpCode.StElem:
-                {
-                    // 栈上：array、index、value（value 占「元素槽数」个槽，操作数即为该槽数）。
-                    var valueSlots = Math.Max(1, instruction.Operand);
-                    for (var i = valueSlots - 1; i >= 0; i--)
-                    {
-                        _pendingElementValue[i] = PopSlot();
-                    }
+                StoreElementSlots(0, Math.Max(1, instruction.Operand));
+                return;
 
+            case OpCode.LdElemField:
+                {
+                    var offset = instruction.Operand & 0xFFFF;
+                    var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
                     var index = PopSlot();
                     var array = PopRef();
-                    StoreElementElements(array, index, _pendingElementValue, valueSlots);
+                    PushElement(array, index, offset, width);
                     return;
                 }
+
+            case OpCode.StElemField:
+                StoreElementSlots(instruction.Operand & 0xFFFF, Math.Max(1, (instruction.Operand >> 16) & 0xFF));
+                return;
 
             // ---------------------------------------------------------------- 对象 ----------------------------------------------------------------
             case OpCode.NewObj:
@@ -351,10 +384,11 @@ public sealed partial class VirtualMachine
 
                     for (var i = _sp; i > start; i--)
                     {
-                        _stack[i] = _stack[i - 1];
+                        CopySlot(i - 1, i);
                     }
 
                     _stack[start] = reference.Index;
+                    _stackReferences[start] = true;
                     _sp++;
                     UpdatePeakStackDepth();
 
@@ -373,6 +407,22 @@ public sealed partial class VirtualMachine
                 MaybeCollect();
                 return;
 
+            case OpCode.NewValue:
+                ConstructValue(_image.Methods[instruction.Operand], frame);
+                return;
+
+            case OpCode.NewDelegate:
+                CreateDelegate(instruction.Operand);
+                return;
+
+            case OpCode.CombineDelegate:
+                CombineDelegates();
+                return;
+
+            case OpCode.RemoveDelegate:
+                RemoveDelegate();
+                return;
+
             case OpCode.CheckNotNull:
                 CheckNonNull(PeekRef());
                 return;
@@ -381,7 +431,7 @@ public sealed partial class VirtualMachine
                 {
                     var exception = PopRef();
                     CheckNonNull(exception);
-                    ThrowException(exception, _lastInstructionSourceLine);
+                    ThrowException(exception, _lastInstructionSourceLine, _lastInstructionSourceColumn);
                     return;
                 }
 
@@ -397,7 +447,7 @@ public sealed partial class VirtualMachine
 
             case OpCode.Catch:
                 // catch 入口：异常对象已在栈顶（由 ThrowException 压入），保存到局部槽位。
-                _stack[frame.SlotBase + instruction.Operand] = PopSlot();
+                CopySlot(--_sp, frame.SlotBase + instruction.Operand);
                 return;
 
             // ---------------------------------------------------------------- 整数运算 ----------------------------------------------------------------
@@ -746,6 +796,10 @@ public sealed partial class VirtualMachine
                 CallVirtualMethod(instruction.Operand);
                 return;
 
+            case OpCode.InvokeDelegate:
+                InvokeDelegate(frame, instruction.Operand);
+                return;
+
             // ---------------------------------------------------------------- 类型 ----------------------------------------------------------------
             case OpCode.Conv:
                 {
@@ -809,6 +863,14 @@ public sealed partial class VirtualMachine
         }
     }
 
+    private int[] GetFieldReferenceSlots(ObjectRef receiver)
+    {
+        var typeIndex = _memory.Heap.GetTypeIndex(receiver);
+        return (uint)typeIndex < (uint)_image.Types.Count
+            ? TypeAt(typeIndex).ReferenceSlots
+            : Array.Empty<int>();
+    }
+
     /// <summary>
     /// 引用相等：字符串按内容比较（符合 C# 与直觉，也让 string switch 可用），
     /// 其余引用按句柄比较。null 仅与 null 相等。
@@ -827,14 +889,42 @@ public sealed partial class VirtualMachine
 
         var leftIsString = _memory.Heap.HasFlag(left, HeapLayout.FlagString);
         var rightIsString = _memory.Heap.HasFlag(right, HeapLayout.FlagString);
-        return leftIsString && rightIsString &&
-               string.Equals(_memory.GetString(left), _memory.GetString(right), StringComparison.Ordinal);
+        if (leftIsString || rightIsString)
+        {
+            return leftIsString && rightIsString &&
+                string.Equals(_memory.GetString(left), _memory.GetString(right), StringComparison.Ordinal);
+        }
+
+        var heap = _memory.Heap;
+        if (!heap.HasFlag(left, HeapLayout.FlagDelegate) || !heap.HasFlag(right, HeapLayout.FlagDelegate) ||
+            heap.GetTypeIndex(left) != heap.GetTypeIndex(right))
+        {
+            return false;
+        }
+
+        if (!heap.HasFlag(left, HeapLayout.FlagDelegateMulticast) && !heap.HasFlag(right, HeapLayout.FlagDelegateMulticast))
+        {
+            return DelegateTargetsEqual(left, right);
+        }
+
+        using var leftTargets = EnumerateDelegateTargets(left).GetEnumerator();
+        using var rightTargets = EnumerateDelegateTargets(right).GetEnumerator();
+        while (leftTargets.MoveNext())
+        {
+            if (!rightTargets.MoveNext() || !DelegateTargetsEqual(leftTargets.Current, rightTargets.Current))
+            {
+                return false;
+            }
+        }
+
+        return !rightTargets.MoveNext();
     }
 
-    /// <summary>
-    /// 数组元素的槽数：由 NewArr 时记录的元素宽度决定。
-    /// 由于数组对象头不再保存元素类型索引，这里通过数据槽总数 / 长度反推。
-    /// </summary>
+    private bool DelegateTargetsEqual(ObjectRef left, ObjectRef right) =>
+        left == right || (_memory.Heap.GetSlot(left, HeapLayout.HeaderSlots) == _memory.Heap.GetSlot(right, HeapLayout.HeaderSlots) &&
+                          _memory.Heap.GetSlot(left, HeapLayout.HeaderSlots + 1) == _memory.Heap.GetSlot(right, HeapLayout.HeaderSlots + 1));
+
+    /// <summary>未知数组布局使用数据槽总数和数组长度计算元素宽度。</summary>
     private static int ArrayElementSlotCount(ObjectRef array, ManagedHeap heap)
     {
         var length = heap.GetArrayLength(array);
@@ -847,38 +937,32 @@ public sealed partial class VirtualMachine
         return Math.Max(1, dataSlots / length);
     }
 
-    /// <summary>暂存正在写入的数组元素值（float 需要 2 槽）。</summary>
-    private readonly int[] _pendingElementValue = new int[2];
-
-    /// <summary>按元素槽数把值写入数组元素。</summary>
-    private void StoreElementElements(ObjectRef array, int index, int[] slots, int slotCount)
+    /// <summary>将栈上的完整值或结构体字段复制到数组元素中。</summary>
+    private void StoreElementSlots(int offset, int slotCount)
     {
-        CheckNonNull(array);
-        if (!_memory.Heap.HasFlag(array, HeapLayout.FlagArray))
-        {
-            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "对非数组对象使用下标赋值。");
-        }
-
-        var length = _memory.Heap.GetArrayLength(array);
-        if (index < 0 || index >= length)
-        {
-            throw new VmRuntimeException(RuntimeExceptionKind.IndexOutOfRange, "数组下标 " + index + " 越界（长度 " + length + "）。");
-        }
-
-        // 元素宽度由指令操作数给出，不再从堆中反推（对象可能已被回收/布局变化）。
-        var baseSlot = HeapLayout.HeaderSlots + index * Math.Max(1, slotCount);
+        var valueStart = _sp - slotCount;
+        var index = _stack[valueStart - 1];
+        var array = new ObjectRef(_stack[valueStart - 2]);
+        var (baseSlot, _) = GetArrayElementAddress(array, index, offset, slotCount);
         for (var i = 0; i < slotCount; i++)
         {
-            _memory.Heap.SetSlot(array, baseSlot + i, slots[i]);
+            _memory.Heap.SetSlot(array, baseSlot + i, _stack[valueStart + i]);
         }
+
+        _sp = valueStart - 2;
     }
 
     /// <summary>按元素槽数把数组元素压栈。</summary>
-    private void PushElement(ObjectRef array, int index, int slotCount)
+    private void PushElement(ObjectRef array, int index, int offset, int slotCount)
     {
         CheckNonNull(array);
         if (_memory.Heap.HasFlag(array, HeapLayout.FlagString))
         {
+            if (offset != 0 || slotCount != 1)
+            {
+                throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "字符串元素只有一个字符槽。");
+            }
+
             var text = _memory.Heap.GetString(array);
             if (index < 0 || index >= text.Length)
             {
@@ -889,22 +973,42 @@ public sealed partial class VirtualMachine
             return;
         }
 
-        if (!_memory.Heap.HasFlag(array, HeapLayout.FlagArray))
+        var (baseSlot, arrayType) = GetArrayElementAddress(array, index, offset, slotCount);
+        for (var i = 0; i < slotCount; i++)
+        {
+            var isReference = arrayType is null ||
+                (arrayType.ElementsAreReferences && offset + i == 0) ||
+                arrayType.ElementReferenceSlots.Contains(offset + i);
+            PushSlot(_memory.Heap.GetSlot(array, baseSlot + i), isReference);
+        }
+    }
+
+    private (int Address, RuntimeType? Type) GetArrayElementAddress(ObjectRef array, int index, int offset, int width)
+    {
+        CheckNonNull(array);
+        var heap = _memory.Heap;
+        if (!heap.HasFlag(array, HeapLayout.FlagArray))
         {
             throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "对非数组对象使用下标访问。");
         }
 
-        var length = _memory.Heap.GetArrayLength(array);
-        if (index < 0 || index >= length)
+        var length = heap.GetArrayLength(array);
+        if ((uint)index >= (uint)length)
         {
             throw new VmRuntimeException(RuntimeExceptionKind.IndexOutOfRange, "数组下标 " + index + " 越界（长度 " + length + "）。");
         }
 
-        var baseSlot = HeapLayout.HeaderSlots + index * slotCount;
-        for (var i = 0; i < slotCount; i++)
+        var typeIndex = heap.GetTypeIndex(array);
+        var type = (uint)typeIndex < (uint)_image.Types.Count && TypeAt(typeIndex).IsArray
+            ? TypeAt(typeIndex)
+            : null;
+        var stride = type is { IsArray: true } ? type.ElementSlotCount : ArrayElementSlotCount(array, heap);
+        if (offset > stride || width > stride - offset)
         {
-            PushSlot(_memory.Heap.GetSlot(array, baseSlot + i));
+            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "数组元素字段槽位越界。");
         }
+
+        return (HeapLayout.HeaderSlots + index * stride + offset, type);
     }
 
     private int LoadElement(ObjectRef array, int index)
@@ -1012,6 +1116,11 @@ public sealed partial class VirtualMachine
         var virtualSlot = operand & 0xFFFF;
         var argumentSlots = (int)((uint)operand >> 16);
         var receiver = new ObjectRef(_stack[_sp - 1 - argumentSlots]);
+        CallMethod(_image.Methods[ResolveVirtualMethodIndex(receiver, virtualSlot)]);
+    }
+
+    private int ResolveVirtualMethodIndex(ObjectRef receiver, int virtualSlot)
+    {
         CheckNonNull(receiver);
         var actualType = TypeAt(ObjectTypeIndexOf(receiver));
         if (virtualSlot >= actualType.VirtualTable.Length)
@@ -1025,7 +1134,218 @@ public sealed partial class VirtualMachine
             throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "虚方法槽 " + virtualSlot + " 在类型 '" + actualType.Name + "' 上未绑定实现。");
         }
 
-        CallMethod(_image.Methods[methodIndex]);
+        return methodIndex;
+    }
+
+    private void CreateDelegate(int operand)
+    {
+        var methodIndex = operand & 0xFFFF;
+        var typeIndex = (int)((uint)operand >> 16);
+        var target = _image.Methods[methodIndex];
+        var receiver = PopRef();
+        if (!target.IsStatic)
+        {
+            CheckNonNull(receiver);
+            if (target.VirtualSlot >= 0)
+            {
+                methodIndex = ResolveVirtualMethodIndex(receiver, target.VirtualSlot);
+            }
+        }
+
+        if (!TypeAt(typeIndex).IsDelegate)
+        {
+            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "委托类型无效。");
+        }
+
+        var heap = _memory.Heap;
+        var reference = heap.Allocate(typeIndex, HeapLayout.FlagDelegate, 3);
+        heap.SetSlot(reference, HeapLayout.HeaderSlots, methodIndex);
+        heap.SetSlot(reference, HeapLayout.HeaderSlots + 1, target.IsStatic ? 0 : receiver.Index);
+        heap.SetSlot(reference, HeapLayout.HeaderSlots + 2, 0);
+        PushRef(reference);
+        MaybeCollect();
+    }
+
+    private void CombineDelegates()
+    {
+        var right = PopRef();
+        var left = PopRef();
+        if (left.IsNull) { PushRef(right); return; }
+        if (right.IsNull) { PushRef(left); return; }
+        CheckDelegateType(left, right);
+        PushRef(CreateMulticastNode(_memory.Heap.GetTypeIndex(left), left, right));
+        MaybeCollect();
+    }
+
+    private ObjectRef CreateMulticastNode(int typeIndex, ObjectRef left, ObjectRef right)
+    {
+        var heap = _memory.Heap;
+        var node = heap.Allocate(typeIndex, HeapLayout.FlagDelegate | HeapLayout.FlagDelegateMulticast, 3);
+        heap.SetSlot(node, HeapLayout.HeaderSlots + 1, left.Index);
+        heap.SetSlot(node, HeapLayout.HeaderSlots + 2, right.Index);
+        return node;
+    }
+
+    private void RemoveDelegate()
+    {
+        var right = PopRef();
+        var left = PopRef();
+        if (left.IsNull || right.IsNull) { PushRef(left); return; }
+        CheckDelegateType(left, right);
+        var leftTargets = EnumerateDelegateTargets(left).ToList();
+        var rightTargets = EnumerateDelegateTargets(right).ToArray();
+        for (var start = leftTargets.Count - rightTargets.Length; start >= 0; start--)
+        {
+            var matches = true;
+            for (var i = 0; i < rightTargets.Length; i++)
+            {
+                if (!DelegateTargetsEqual(leftTargets[start + i], rightTargets[i])) { matches = false; break; }
+            }
+
+            if (matches)
+            {
+                leftTargets.RemoveRange(start, rightTargets.Length);
+                PushRef(BuildDelegateChain(_memory.Heap.GetTypeIndex(left), leftTargets));
+                MaybeCollect();
+                return;
+            }
+        }
+
+        PushRef(left);
+    }
+
+    private void CheckDelegateType(ObjectRef left, ObjectRef right)
+    {
+        if (!_memory.Heap.HasFlag(left, HeapLayout.FlagDelegate) || !_memory.Heap.HasFlag(right, HeapLayout.FlagDelegate) ||
+            _memory.Heap.GetTypeIndex(left) != _memory.Heap.GetTypeIndex(right))
+            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "委托类型不匹配。");
+    }
+
+    private IEnumerable<ObjectRef> EnumerateDelegateTargets(ObjectRef reference)
+    {
+        var heap = _memory.Heap;
+        var pending = new Stack<ObjectRef>();
+        pending.Push(reference);
+        while (pending.TryPop(out var node))
+        {
+            if (heap.HasFlag(node, HeapLayout.FlagDelegateMulticast))
+            {
+                pending.Push(new ObjectRef(heap.GetSlot(node, HeapLayout.HeaderSlots + 2)));
+                pending.Push(new ObjectRef(heap.GetSlot(node, HeapLayout.HeaderSlots + 1)));
+            }
+            else
+            {
+                yield return node;
+            }
+        }
+    }
+
+    private ObjectRef BuildDelegateChain(int typeIndex, IReadOnlyList<ObjectRef> targets)
+    {
+        if (targets.Count == 0) return ObjectRef.Null;
+        var result = targets[0];
+        for (var i = 1; i < targets.Count; i++)
+        {
+            result = CreateMulticastNode(typeIndex, result, targets[i]);
+        }
+
+        return result;
+    }
+
+    private ExecutableMethod GetDelegateTarget(ObjectRef reference)
+    {
+        CheckNonNull(reference);
+        if (!_memory.Heap.HasFlag(reference, HeapLayout.FlagDelegate))
+        {
+            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "调用目标不是委托对象。");
+        }
+
+        return _image.Methods[_memory.Heap.GetSlot(reference, HeapLayout.HeaderSlots)];
+    }
+
+    private void InvokeDelegate(Frame caller, int argumentSlots)
+    {
+        var start = _sp - argumentSlots - 1;
+        var reference = new ObjectRef(_stack[start]);
+        if (!_memory.Heap.HasFlag(reference, HeapLayout.FlagDelegateMulticast))
+        {
+            InvokeSingleDelegate(reference, GetDelegateTarget(reference), argumentSlots);
+            return;
+        }
+
+        var invocation = GetMulticastInvocation(caller, reference);
+        var next = invocation.Targets.Current;
+        var target = GetDelegateTarget(next);
+
+        if (!invocation.Targets.MoveNext())
+        {
+            invocation.Targets.Dispose();
+            caller.PendingDelegateInvocation = null;
+            InvokeSingleDelegate(next, target, argumentSlots);
+            return;
+        }
+
+        invocation.IsContinuation = true;
+        // 在调用方栈上保留最初的委托和参数，当前目标使用一份副本。
+        EnsureStack(argumentSlots + 1);
+        Array.Copy(_stack, start, _stack, _sp, argumentSlots + 1);
+        Array.Copy(_stackReferences, start, _stackReferences, _sp, argumentSlots + 1);
+        _sp += argumentSlots + 1;
+        UpdatePeakStackDepth();
+        InvokeSingleDelegate(next, target, argumentSlots);
+        if (ReferenceEquals(caller, Top))
+        {
+            ResumeMulticastInvocation(caller, invocation);
+        }
+        else
+        {
+            invocation.WaitingForTarget = true;
+        }
+    }
+
+    private MulticastInvocation GetMulticastInvocation(Frame caller, ObjectRef reference)
+    {
+        if (caller.PendingDelegateInvocation is { } invocation)
+        {
+            return invocation;
+        }
+
+        var targets = EnumerateDelegateTargets(reference).GetEnumerator();
+        targets.MoveNext();
+        return caller.PendingDelegateInvocation = new MulticastInvocation(targets, _sp);
+    }
+
+    private void InvokeSingleDelegate(ObjectRef reference, ExecutableMethod target, int argumentSlots)
+    {
+        var start = _sp - argumentSlots - 1;
+        var expectedArgumentSlots = target.AbsoluteArgumentSlots - (target.IsStatic ? 0 : 1);
+        if (argumentSlots != expectedArgumentSlots)
+        {
+            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "委托实参槽数与目标方法不匹配。");
+        }
+
+        if (target.IsStatic)
+        {
+            // 静态方法不接收 this，移除委托对象槽并保留实参顺序与引用标记。
+            Array.Copy(_stack, start + 1, _stack, start, argumentSlots);
+            Array.Copy(_stackReferences, start + 1, _stackReferences, start, argumentSlots);
+            _sp--;
+        }
+        else
+        {
+            // 实例方法使用创建委托时捕获的目标对象作为 this。
+            _stack[start] = _memory.Heap.GetSlot(reference, HeapLayout.HeaderSlots + 1);
+            _stackReferences[start] = true;
+        }
+
+        CallMethod(target);
+    }
+
+    private void ResumeMulticastInvocation(Frame caller, MulticastInvocation invocation)
+    {
+        invocation.WaitingForTarget = false;
+        _sp = invocation.ArgumentEnd;
+        caller.Pc--;
     }
 
     private void CallMethod(ExecutableMethod target)
@@ -1034,6 +1354,21 @@ public sealed partial class VirtualMachine
         if (target.Intrinsic != MiniCLR.Core.Semantics.IntrinsicKind.None)
         {
             ExecuteIntrinsic(target);
+            return;
+        }
+
+        if (_options.EnableJit && !_options.Trace && _debugHook is null && _options.MaxInstructions == 0 &&
+            _callStack.Count < _options.MaxCallDepth && PrimitiveMethodJit.Get(target) is { } jit &&
+            (long)_sp + target.LocalSlotCount + jit.EvaluationSlots <= _options.MaxStackSlots)
+        {
+            EnsureStack(target.LocalSlotCount + jit.EvaluationSlots);
+            var frameBase = _sp - target.TotalArgumentSlots;
+            var value = jit.Execute(_stack, frameBase, out var instructions, out var evaluationPeak);
+            _peakSp = Math.Max(_peakSp, _sp + target.LocalSlotCount + evaluationPeak);
+            _sp = frameBase;
+            PushSlot(value);
+            _instructionCount += instructions;
+            _jitCalls++;
             return;
         }
 
@@ -1327,6 +1662,7 @@ public sealed partial class VirtualMachine
 
     private readonly record struct FinallyContinuation(
         Frame Frame, ExceptionClause Handler, int? Target, ObjectRef Exception, int ExceptionSourceLine,
+        int ExceptionSourceColumn = 0,
         IReadOnlyList<string>? ExceptionStackTrace = null);
 
     private Stack<FinallyContinuation>? _pendingFinally;
@@ -1343,11 +1679,16 @@ public sealed partial class VirtualMachine
         EnterFinally(new FinallyContinuation(frame, handler, target, ObjectRef.Null, 0));
     }
 
-    private void ThrowException(ObjectRef exception, int sourceLine, IReadOnlyList<string>? stackTrace = null)
+    private void ThrowException(ObjectRef exception, int sourceLine, int sourceColumn, IReadOnlyList<string>? stackTrace = null)
     {
         while (_callStack.Count > 0)
         {
             var frame = Top;
+            if (frame.PendingDelegateInvocation is { } invocation)
+            {
+                invocation.Targets.Dispose();
+                frame.PendingDelegateInvocation = null;
+            }
             var handler = FindHandler(frame, target: null);
             DiscardExitedFinallyHandlers(frame, handler?.HandlerOffset ?? -1);
             if (handler is { Kind: ExceptionClauseKind.Catch })
@@ -1362,16 +1703,23 @@ public sealed partial class VirtualMachine
             stackTrace ??= CaptureExceptionStackTrace();
             if (handler is not null)
             {
-                EnterFinally(new FinallyContinuation(frame, handler, null, exception, sourceLine, stackTrace));
+                EnterFinally(new FinallyContinuation(frame, handler, null, exception, sourceLine, sourceColumn, stackTrace));
                 return;
             }
 
             _callStack.Pop();
+            if (frame.InitializingTypeIndex >= 0)
+            {
+                var typeIndex = frame.InitializingTypeIndex;
+                _initializationStates[typeIndex] = InitializationState.Failed;
+                _initializationFailures[typeIndex] = new InitializationFailure(exception, sourceLine, sourceColumn, stackTrace);
+            }
             _framesProducingObject.Remove(frame);
             _sp = frame.StackBase;
         }
 
         _lastInstructionSourceLine = sourceLine;
+        _lastInstructionSourceColumn = sourceColumn;
         throw new UncaughtExceptionSignal(GetExceptionMessage(exception), stackTrace ?? Array.Empty<string>());
     }
 
@@ -1411,7 +1759,7 @@ public sealed partial class VirtualMachine
         }
         else
         {
-            ThrowException(continuation.Exception, continuation.ExceptionSourceLine, continuation.ExceptionStackTrace);
+            ThrowException(continuation.Exception, continuation.ExceptionSourceLine, continuation.ExceptionSourceColumn, continuation.ExceptionStackTrace);
         }
     }
 

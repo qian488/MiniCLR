@@ -5,6 +5,9 @@ namespace MiniCLR.Core.Bytecode;
 /// <summary>一条字节码指令。操作数为 int32，含义由操作码决定。</summary>
 public readonly record struct Instruction(OpCode OpCode, int Operand, int SourceLine)
 {
+    /// <summary>指令对应的源码列（1 起，0 表示未知）。</summary>
+    public int SourceColumn { get; init; }
+
     /// <inheritdoc />
     public override string ToString() => OpCode + " " + Operand;
 }
@@ -38,6 +41,9 @@ public sealed class MethodBody
 
     /// <summary>槽位 → 变量名（调试器展示局部变量用；含 this 与参数槽位）。</summary>
     public IReadOnlyDictionary<int, string> SlotNames { get; init; } = new Dictionary<int, string>();
+
+    /// <summary>帧槽位中保存托管引用的槽位号（含 this、参数和局部变量）。</summary>
+    public IReadOnlyList<int> ReferenceSlots { get; init; } = Array.Empty<int>();
 
     /// <summary>异常处理表的数量。</summary>
     public int InstructionCount => Instructions.Count;

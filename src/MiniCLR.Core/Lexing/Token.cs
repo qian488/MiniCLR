@@ -9,10 +9,16 @@ public enum TokenKind
     IntLiteral,
     FloatLiteral,
     StringLiteral,
+    InterpolatedStringStart,
+    InterpolatedStringText,
+    InterpolatedStringEnd,
     CharLiteral,
 
     // 关键字
     KwClass,
+    KwEnum,
+    KwStruct,
+    KwDelegate,
     KwInterface,
     KwExtends,
     KwImplements,
@@ -54,6 +60,8 @@ public enum TokenKind
     KwTry,
     KwCatch,
     KwFinally,
+    KwNamespace,
+    KwUsing,
 
     // 标点
     LeftParen,
@@ -90,6 +98,7 @@ public enum TokenKind
     LessEqual,
     GreaterEqual,
     Equal,
+    FatArrow,
     PlusEqual,
     MinusEqual,
     StarEqual,

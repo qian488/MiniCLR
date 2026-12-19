@@ -74,6 +74,39 @@ public sealed class Compilation
     /// <summary>查找类型；不存在返回 <c>null</c>。</summary>
     public ClassInfo? FindType(string name) => Types.TryGetValue(name, out var info) ? info : null;
 
+    internal IReadOnlyList<string> Imports { get; set; } = Array.Empty<string>();
+
+    internal ClassInfo? FindType(string name, ClassInfo? context) =>
+        FindType(QualifyTypeName(name, context?.Declaration?.Namespace, Types.ContainsKey, Imports));
+
+    internal static string QualifyTypeName(string name, string? namespaceName, Func<string, bool> exists, IReadOnlyList<string>? imports = null)
+    {
+        while (!string.IsNullOrEmpty(namespaceName))
+        {
+            var qualified = namespaceName + "." + name;
+            if (exists(qualified))
+            {
+                return qualified;
+            }
+
+            var separator = namespaceName.LastIndexOf('.');
+            namespaceName = separator < 0 ? null : namespaceName[..separator];
+        }
+
+        if (exists(name) || imports is null) return name;
+
+        string? match = null;
+        foreach (var imported in imports)
+        {
+            var candidate = imported + "." + name;
+            if (!exists(candidate)) continue;
+            if (match is not null) return name; // 两个导入均匹配时，由调用方报告未能唯一解析类型。
+            match = candidate;
+        }
+
+        return match ?? name;
+    }
+
     /// <summary>按「类型名.方法名/参数个数」查找方法。</summary>
     public MethodSymbol? FindMethod(string qualifiedName) =>
         _methods.TryGetValue(qualifiedName, out var method) ? method : null;
@@ -85,6 +118,11 @@ public sealed class Compilation
     internal static Compilation CreateInternal(IReadOnlyList<ClassInfo> ordered) => new(ordered);
 
     internal void SetTypes(IReadOnlyDictionary<string, ClassInfo> types) => Types = types;
+
+    internal void AddSyntheticType(ClassInfo type)
+    {
+        ((List<ClassInfo>)OrderedTypes).Add(type);
+    }
 
     internal void SetBuiltInRoots(ClassInfo objectType, ClassInfo stringType, ClassInfo exceptionType)
     {

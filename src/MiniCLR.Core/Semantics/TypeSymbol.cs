@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using MiniCLR.Core.Ast;
 
 namespace MiniCLR.Core.Semantics;
 
@@ -44,10 +45,13 @@ public sealed class TypeSymbol
     public TypeKind Kind { get; }
 
     /// <summary>对象实例中该类型值占用的槽位数（int = 1，float = 2，引用 = 1，数组 = 1）。</summary>
-    public int SlotCount { get; }
+    public int SlotCount { get; internal set; }
 
     /// <summary>是否为 int。</summary>
     public bool IsInt => ReferenceEquals(this, Int);
+
+    public bool IsEnum => ClassInfo?.IsEnum == true;
+    public bool IsStruct => ClassInfo?.IsStruct == true;
 
     /// <summary>是否为 float。</summary>
     public bool IsFloat => ReferenceEquals(this, Float);
@@ -77,12 +81,16 @@ public sealed class TypeSymbol
     public bool IsReferenceLike => Kind is TypeKind.Reference or TypeKind.Array;
 
     /// <summary>是否可以从 <paramref name="value"/> 隐式赋值给本类型的变量。</summary>
-    public bool IsAssignableFrom(TypeSymbol value)
+    public bool IsAssignableFrom(TypeSymbol value) => IsAssignableFrom(value, variancePath: null);
+
+    private bool IsAssignableFrom(TypeSymbol value, HashSet<(ClassInfo Target, ClassInfo Source)>? variancePath)
     {
         if (ReferenceEquals(this, value))
         {
             return true;
         }
+
+        if (IsEnum || value.IsEnum || IsStruct || value.IsStruct) return false;
 
         if (ReferenceEquals(value, Null))
         {
@@ -103,10 +111,63 @@ public sealed class TypeSymbol
         // 引用类型之间存在继承关系时允许（子类 → 父类 / 接口）。
         if (ClassInfo is { } target && value.ClassInfo is { } source)
         {
-            return ClassHierarchy.IsDerivedFromOrImplements(source, target);
+            if (ClassHierarchy.IsDerivedFromOrImplements(source, target) || IsVariantAssignableFrom(target, source, variancePath))
+            {
+                return true;
+            }
+
+            if (target.IsInterface && target.GenericTemplateName is not null)
+            {
+                foreach (var inherited in source.AllInterfaces)
+                {
+                    if (IsVariantAssignableFrom(target, inherited, variancePath)) return true;
+                }
+            }
         }
 
         return false;
+    }
+
+    private static bool IsVariantAssignableFrom(ClassInfo target, ClassInfo source, HashSet<(ClassInfo Target, ClassInfo Source)>? path)
+    {
+        if (!(target.IsDelegate || target.IsInterface) || target.GenericTemplateName is null ||
+            source.GenericTemplateName != target.GenericTemplateName ||
+            target.Declaration is not { } declaration || !ReferenceEquals(declaration, source.Declaration) ||
+            declaration.TypeParameterVariances.Count == 0)
+        {
+            return false;
+        }
+
+        path ??= new();
+        if (!path.Add((target, source))) return false;
+        try
+        {
+            for (var i = 0; i < declaration.TypeParameters.Count; i++)
+            {
+                var name = declaration.TypeParameters[i];
+                var to = target.TypeBindings[name];
+                var from = source.TypeBindings[name];
+                if (ReferenceEquals(to, from)) continue;
+                if (!to.IsReferenceLike || !from.IsReferenceLike) return false;
+
+                var variance = declaration.TypeParameterVariances[i];
+                if (!(variance switch
+                    {
+                        TypeParameterVariance.Covariant => to.IsAssignableFrom(from, path),
+                        TypeParameterVariance.Contravariant => from.IsAssignableFrom(to, path),
+                        _ => false,
+                    }))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        finally
+        {
+            path.Remove((target, source));
+        }
     }
 
     /// <summary>是否为数值类型（int 或 float）。</summary>
@@ -123,7 +184,12 @@ public sealed class TypeSymbol
 
     /// <summary>设置类信息（只在编译器初始化阶段调用一次）。</summary>
     internal static TypeSymbol CreateClassType(ClassInfo info) =>
-        new(info.Name, TypeKind.Reference, 1) { ClassInfo = info };
+        new(info.Name, info.IsEnum || info.IsStruct ? TypeKind.Nullable : TypeKind.Reference, 1) { ClassInfo = info };
+
+    /// <summary>值表示中的托管引用槽位，相对于值起点。</summary>
+    public IReadOnlyList<int> ReferenceSlotOffsets => IsReferenceLike ? ReferenceOffsetZero : ClassInfo?.IsStruct == true ? ClassInfo.ValueReferenceSlots : Array.Empty<int>();
+
+    private static readonly int[] ReferenceOffsetZero = { 0 };
 
     /// <inheritdoc />
     public override string ToString() => Name;

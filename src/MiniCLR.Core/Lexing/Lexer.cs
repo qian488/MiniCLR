@@ -13,6 +13,9 @@ public sealed class Lexer
     private static readonly Dictionary<string, TokenKind> Keywords = new(StringComparer.Ordinal)
     {
         ["class"] = TokenKind.KwClass,
+        ["enum"] = TokenKind.KwEnum,
+        ["struct"] = TokenKind.KwStruct,
+        ["delegate"] = TokenKind.KwDelegate,
         ["interface"] = TokenKind.KwInterface,
         ["extends"] = TokenKind.KwExtends,
         ["implements"] = TokenKind.KwImplements,
@@ -54,6 +57,8 @@ public sealed class Lexer
         ["try"] = TokenKind.KwTry,
         ["catch"] = TokenKind.KwCatch,
         ["finally"] = TokenKind.KwFinally,
+        ["namespace"] = TokenKind.KwNamespace,
+        ["using"] = TokenKind.KwUsing,
     };
 
     private readonly string _text;
@@ -114,34 +119,26 @@ public sealed class Lexer
                 break;
             }
 
-            var start = _position;
-            var startLine = _line;
-            var startColumn = _column;
-            var c = Peek();
-
-            if (c == '_' || char.IsLetter(c))
-            {
-                LexIdentifier(start, startLine, startColumn);
-            }
-            else if (char.IsDigit(c))
-            {
-                LexNumber(start, startLine, startColumn);
-            }
-            else if (c == '"')
-            {
-                LexString(start, startLine, startColumn);
-            }
-            else if (c == '\'')
-            {
-                LexChar(start, startLine, startColumn);
-            }
-            else
-            {
-                LexPunctuationOrOperator(start, startLine, startColumn);
-            }
+            LexToken();
         }
 
         _tokens.Add(new Token(TokenKind.EndOfFile, string.Empty, new SourceSpan(_position, 0, _line, _column), 0, 0));
+    }
+
+    private void LexToken()
+    {
+        var start = _position;
+        var startLine = _line;
+        var startColumn = _column;
+        var c = Peek();
+
+        if (c == '_' || char.IsLetter(c)) LexIdentifier(start, startLine, startColumn);
+        else if (char.IsDigit(c)) LexNumber(start, startLine, startColumn);
+        else if (c == '$' && Peek(1) == '"') LexInterpolatedString(start, startLine, startColumn);
+        else if (c == '@' && Peek(1) == '"') LexVerbatimString(start, startLine, startColumn);
+        else if (c == '"') LexString(start, startLine, startColumn);
+        else if (c == '\'') LexChar(start, startLine, startColumn);
+        else LexPunctuationOrOperator(start, startLine, startColumn);
     }
 
     /// <summary>跳过空白、行注释（//）与块注释（/* */）。</summary>
@@ -329,6 +326,127 @@ public sealed class Lexer
         _tokens.Add(new Token(TokenKind.StringLiteral, builder.ToString(), span, 0, 0));
     }
 
+    private void LexVerbatimString(int start, int startLine, int startColumn)
+    {
+        Advance();
+        Advance();
+        var text = new StringBuilder();
+        while (!IsAtEnd)
+        {
+            var c = Advance();
+            if (c == '"')
+            {
+                if (Peek() != '"')
+                {
+                    _tokens.Add(new Token(TokenKind.StringLiteral, text.ToString(), CurrentSpan(start, startLine, startColumn), 0, 0));
+                    return;
+                }
+
+                Advance();
+            }
+
+            text.Append(c);
+        }
+
+        _diagnostics.ReportError(DiagnosticCodes.UnterminatedString, "逐字字符串没有闭合的引号。", CurrentSpan(start, startLine, startColumn), CompilationStage.Lexing);
+    }
+
+    private void LexInterpolatedString(int start, int startLine, int startColumn)
+    {
+        Advance(); // $
+        Advance(); // opening quote
+        _tokens.Add(new Token(TokenKind.InterpolatedStringStart, "$\"", CurrentSpan(start, startLine, startColumn), 0, 0));
+
+        var textStart = _position;
+        var textLine = _line;
+        var textColumn = _column;
+        var text = new StringBuilder();
+        while (!IsAtEnd)
+        {
+            if (Peek() == '"')
+            {
+                EmitInterpolatedText(text, textStart, textLine, textColumn);
+                var endStart = _position;
+                Advance();
+                _tokens.Add(new Token(TokenKind.InterpolatedStringEnd, "\"", CurrentSpan(endStart, _line, _column - 1), 0, 0));
+                return;
+            }
+
+            if (Peek() == '\\')
+            {
+                ReadEscape(text);
+                continue;
+            }
+
+            if (Peek() == '{' && Peek(1) == '{')
+            {
+                text.Append('{');
+                Advance();
+                Advance();
+                continue;
+            }
+
+            if (Peek() == '}' && Peek(1) == '}')
+            {
+                text.Append('}');
+                Advance();
+                Advance();
+                continue;
+            }
+
+            if (Peek() == '}')
+            {
+                _diagnostics.ReportError(DiagnosticCodes.UnexpectedCharacter, "插值字符串中的 '}' 必须写成 '}}'。", new SourceSpan(_position, 1, _line, _column), CompilationStage.Lexing);
+                Advance();
+                continue;
+            }
+
+            if (Peek() is '\r' or '\n') break;
+
+            if (Peek() != '{')
+            {
+                text.Append(Advance());
+                continue;
+            }
+
+            EmitInterpolatedText(text, textStart, textLine, textColumn);
+            var openStart = _position;
+            Advance();
+            _tokens.Add(new Token(TokenKind.LeftBrace, "{", CurrentSpan(openStart, _line, _column - 1), 0, 0));
+
+            var depth = 1;
+            while (!IsAtEnd && depth > 0)
+            {
+                SkipTrivia();
+                if (IsAtEnd) break;
+                var current = Peek();
+                if (current == '{') depth++;
+                else if (current == '}') depth--;
+                LexToken();
+            }
+
+            if (depth != 0)
+            {
+                _diagnostics.ReportError(DiagnosticCodes.UnterminatedString, "插值字符串中的表达式没有闭合的 '}'。", CurrentSpan(start, startLine, startColumn), CompilationStage.Lexing);
+                return;
+            }
+
+            text.Clear();
+            textStart = _position;
+            textLine = _line;
+            textColumn = _column;
+        }
+
+        _diagnostics.ReportError(DiagnosticCodes.UnterminatedString, "插值字符串字面量没有闭合的 '\"'。", CurrentSpan(start, startLine, startColumn), CompilationStage.Lexing);
+    }
+
+    private void EmitInterpolatedText(StringBuilder text, int start, int line, int column)
+    {
+        if (text.Length == 0) return;
+        _tokens.Add(new Token(TokenKind.InterpolatedStringText, text.ToString(), new SourceSpan(start, _position - start, line, column), 0, 0));
+        text.Clear();
+    }
+
     private void LexChar(int start, int startLine, int startColumn)
     {
         Advance(); // 开头的单引号
@@ -485,6 +603,7 @@ public sealed class Lexer
                 break;
             case '=':
                 if (Match('=')) { kind = TokenKind.EqualEqual; }
+                else if (Match('>')) { kind = TokenKind.FatArrow; }
                 else { kind = TokenKind.Equal; }
                 break;
             case '?':

@@ -85,6 +85,7 @@ public static class Program
         Console.WriteLine("选项：");
         Console.WriteLine("  --gc <槽数>   堆自动回收阈值（默认 65536）");
         Console.WriteLine("  --max <指令>  指令数上限（防止死循环）");
+        Console.WriteLine("  --no-jit     禁用标量方法 CLR JIT 后端");
     }
 
     // ================================================================== run ==================================================================
@@ -124,7 +125,8 @@ public static class Program
                 "，耗时 " + execution.ElapsedMilliseconds + "ms" +
                 "，GC " + execution.CollectionCount + " 次" +
                 "，存活对象 " + execution.LiveObjects +
-                "，峰值栈 " + execution.PeakStackSlots + " 槽");
+                "，峰值栈 " + execution.PeakStackSlots + " 槽" +
+                "，JIT 调用 " + execution.JitCalls);
         }
 
         return 0;
@@ -136,6 +138,7 @@ public static class Program
         {
             Output = Console.Out,
             Trace = trace,
+            EnableJit = !HasFlag(args, "--no-jit"),
         };
 
         if (GetOptionValue(args, "--gc") is { } gcText && int.TryParse(gcText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var gc) && gc > 0)

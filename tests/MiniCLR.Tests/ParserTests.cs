@@ -90,12 +90,11 @@ public class ParserTests
     }
 
     [Test]
-    public void ReportsUnsupportedTernaryButRecovers()
+    public void ParsesTernaryExpression()
     {
         var (program, bag) = Parse("int x = 1; int y = 2; int z = x > y ? 1 : 2; print(x);");
 
-        Assert.That(bag.HasErrors, Is.True);
-        Assert.That(bag.Items.Select(d => d.Code), Does.Contain(DiagnosticCodes.UnexpectedToken));
+        Assert.That(bag.HasErrors, Is.False, string.Join("; ", bag.Items));
         Assert.That(program.TopLevelStatements.Count, Is.GreaterThanOrEqualTo(3));
     }
 

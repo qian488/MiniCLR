@@ -3,7 +3,7 @@
 `tools/MiniCLR.Benchmarks` 是 MiniCLR 的性能基准工具：把内置的 MiniCLR 源码场景
 交给 `MiniCLR.Core.Compiler` 编译，经 `MiniCLR.Vm.ImageBuilder` 构建可执行映像后，
 在 `MiniCLR.Vm.VirtualMachine` 中重复执行，统计**执行指令数**、**耗时**、
-**ns/指令**与 **M 指令/秒**，用于观察优化前后的变化，防止性能回退。
+**ns/指令**、**M 指令/秒**与 **JIT 调用次数**，用于观察优化前后的变化。
 
 工具不依赖外部 NuGet 包，使用独立的 `net8.0` 控制台工程，并已加入
 `run-tests.ps1` 的构建列表与 `MiniCLR.sln`。
@@ -22,6 +22,9 @@ dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll
 # 快速跑一遍（warmup 0 次 + 正式计时 1 次）
 dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --quick
 
+# 使用解释器运行相同场景
+dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --no-jit
+
 # 自定义正式计时次数与预热次数
 dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --runs 7 --warmup 2
 
@@ -38,6 +41,7 @@ dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --help
 | `--runs N` | 每个场景正式计时 N 次（默认 `3`） |
 | `--warmup N` | 每个场景预热 N 次，不计入结果（默认 `1`） |
 | `--quick` | 快速模式，等价于 `--warmup 0 --runs 1` |
+| `--no-jit` | 禁用 MiniCLR 标量方法 JIT |
 | `--help` / `-h` | 输出帮助与全部场景说明 |
 
 ---
@@ -58,7 +62,7 @@ dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --help
   - `ns/指令 = 中位耗时(ms) × 1,000,000 / 指令数`
   - `M 指令/秒 = 指令数 / 中位耗时(ms) / 1,000`
 - **GC 次数**：取各次运行的中位数，来自 `ExecutionResult.CollectionCount`。
-- **指令上限**：`MaxInstructions = 1,000,000,000`，`MaxCallDepth = 512`（足够完成所有场景）。
+- **执行上限**：`MaxCallDepth = 512`。开启 JIT 时运行内置的有限循环，`--no-jit` 额外启用 10 亿条指令的执行预算。
 - **默认 GC 阈值**：`GcThresholdSlots = 65536` 槽；仅 `gc-stress` 显式设为 `256`。
 
 ---
@@ -68,6 +72,7 @@ dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --help
 | 场景 | 覆盖点 | 说明 | 期望输出 |
 | --- | --- | --- | --- |
 | `int-loop` | 整数算术、循环、局部变量 | 100 万次循环累加 `sum += i % 1000` | `499500000` |
+| `scalar-method` | 标量 JIT、分支、循环、位运算 | 在静态方法中执行 100 万次条件累加，可用 `--no-jit` 对照 | `5500000` |
 | `fib-recursion` | 静态方法调用、递归、调用栈 | 朴素递归 `Fib(24)`，约 15 万次方法调用 | `46368` |
 | `array-walk` | 数组分配、下标读写、`foreach` | 分配 `int[50000]` 写入后遍历求和 | `2398830` |
 | `object-alloc` | 类实例分配、构造函数、实例方法 | 分配 5000 个含 2 字段的对象并调用 `Sum()` | `370000` |

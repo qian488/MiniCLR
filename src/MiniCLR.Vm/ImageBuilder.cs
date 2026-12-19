@@ -28,11 +28,14 @@ public static class ImageBuilder
                 ReturnSlotCount = symbol.ReturnType.IsVoid ? 0 : symbol.ReturnType.SlotCount,
                 ReturnTypeName = symbol.ReturnType.Name,
                 IsStatic = symbol.IsStatic,
+                InstanceReceiverSlotCount = symbol.ReceiverSlotCount,
+                IsValueConstructor = symbol.IsConstructor && symbol.DeclaringType.IsStruct,
                 ParameterSlotCounts = symbol.Parameters.Select(p => p.Type.SlotCount).ToArray(),
                 ParameterNames = symbol.Parameters.Select(p => p.Name).ToArray(),
                 ParameterTypeNames = symbol.Parameters.Select(p => p.Type.Name).ToArray(),
                 OwnerTypeName = symbol.DeclaringType.Name,
                 SlotNames = body?.SlotNames ?? new Dictionary<int, string>(),
+                ReferenceSlots = BuildReferenceSlots(symbol, body),
                 LocalSlotCount = body?.LocalSlotCount ?? 0,
                 ExceptionClauses = body?.ExceptionClauses.ToArray() ?? Array.Empty<ExceptionClause>(),
                 OwnerTypeIndex = program.Image.GetTypeInfoIndex(symbol.DeclaringType.Type),
@@ -43,10 +46,13 @@ public static class ImageBuilder
 
         // 2. 静态字段基址。
         var staticBase = new Dictionary<ClassInfo, int>();
+        var staticReferenceSlots = new List<int>();
         var staticCursor = 0;
         foreach (var type in compilation.OrderedTypes)
         {
             staticBase[type] = staticCursor;
+            staticReferenceSlots.AddRange(type.StaticFields
+                .SelectMany(field => field.Type.ReferenceSlotOffsets.Select(offset => staticCursor + field.StaticSlot + offset)));
             staticCursor += type.StaticSlotCount;
         }
 
@@ -58,6 +64,10 @@ public static class ImageBuilder
 
         var stringArrayIndex = program.Image.GetTypeInfoIndex(TypeSymbol.MakeArray(compilation.StringType.Type));
         var typeInfos = program.Image.TypeInfos;
+        var variantGroups = typeInfos.Select((type, index) => (Type: type, Index: index))
+            .Where(entry => entry.Type.ClassInfo is { GenericTemplateName: not null, Declaration.TypeParameterVariances.Count: > 0 })
+            .GroupBy(entry => entry.Type.ClassInfo!.GenericTemplateName!, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
         var types = new List<RuntimeType>(typeInfos.Count);
         for (var i = 0; i < typeInfos.Count; i++)
         {
@@ -78,6 +88,7 @@ public static class ImageBuilder
                     ElementTypeIndex = program.Image.GetTypeInfoIndex(symbol.ElementType),
                     ElementSlotCount = elementSlots,
                     ElementsAreReferences = symbol.ElementType?.IsReferenceLike == true,
+                    ElementReferenceSlots = symbol.ElementType?.ReferenceSlotOffsets.ToArray() ?? Array.Empty<int>(),
                     StaticBase = 0,
                     StaticSlotCount = 0,
                 });
@@ -89,12 +100,19 @@ public static class ImageBuilder
             {
                 Name = classInfo.Name,
                 InstanceSlotCount = classInfo.InstanceSlotCount,
-                ReferenceSlots = classInfo.InstanceFields.Where(f => f.Type.IsReferenceLike).Select(f => f.Slot).ToArray(),
+                ReferenceSlots = classInfo.IsDelegate
+                    ? [1, 2]
+                    : classInfo.InstanceFields.SelectMany(f => f.Type.ReferenceSlotOffsets.Select(offset => f.Slot + offset)).ToArray(),
                 VirtualTable = new int[classInfo.HeaderSlotCount],
                 BaseTypeIndex = baseTypeInfoIndex,
                 InterfaceIndices = classInfo.AllInterfaces.Select(i => program.Image.GetTypeInfoIndex(i.Type)).ToArray(),
                 IsException = ReferenceEquals(classInfo, compilation.ExceptionType),
                 IsInterface = classInfo.IsInterface,
+                IsDelegate = classInfo.IsDelegate,
+                VariantTargets = classInfo.GenericTemplateName is { } templateName &&
+                    variantGroups.TryGetValue(templateName, out var variants)
+                        ? variants.Where(entry => entry.Index != i && entry.Type.IsAssignableFrom(symbol)).Select(entry => entry.Index).ToArray()
+                        : Array.Empty<int>(),
                 StaticBase = staticBase.TryGetValue(classInfo, out var sb) ? sb : 0,
                 StaticSlotCount = classInfo.StaticSlotCount,
             });
@@ -127,6 +145,11 @@ public static class ImageBuilder
                     table[slot] = method.VirtualSlot >= 0 ? table[method.VirtualSlot] : program.Image.GetMethodIndex(method);
                 }
             }
+
+            if (!classInfo.IsInterface)
+            {
+                BindVariantInterfaceSlots(type, table, types, typeInfos);
+            }
         }
 
         // 4. 静态初始化器。
@@ -147,6 +170,8 @@ public static class ImageBuilder
             Doubles = program.Image.Doubles.ToArray(),
             EntryPointIndex = program.Image.GetMethodIndex(compilation.EntryPoint!),
             StaticSlotCount = staticCursor,
+            StaticReferenceSlots = staticReferenceSlots,
+            HasExactReferenceMaps = true,
             ObjectTypeIndex = program.Image.GetTypeInfoIndex(compilation.ObjectType.Type),
             ExceptionTypeIndex = program.Image.GetTypeInfoIndex(compilation.ExceptionType.Type),
             StringTypeIndex = program.Image.GetTypeInfoIndex(compilation.StringType.Type),
@@ -158,6 +183,48 @@ public static class ImageBuilder
                 .GroupBy(pair => pair.Name, StringComparer.Ordinal)
                 .ToDictionary(group => group.Key, group => group.First().i, StringComparer.Ordinal),
         };
+    }
+
+    private static void BindVariantInterfaceSlots(RuntimeType owner, int[] table,
+        IReadOnlyList<RuntimeType> types, IReadOnlyList<TypeSymbol> symbols)
+    {
+        if (!owner.InterfaceIndices.Any(index => types[index].VariantTargets.Length > 0)) return;
+
+        // 精确契约优先。没有精确契约时，按已实现接口的声明顺序选择兼容契约。
+        var mapped = new HashSet<int>(owner.InterfaceIndices);
+        foreach (var sourceIndex in owner.InterfaceIndices)
+        {
+            var source = symbols[sourceIndex].ClassInfo!;
+            foreach (var targetIndex in types[sourceIndex].VariantTargets)
+            {
+                if (!mapped.Add(targetIndex)) continue;
+                var target = symbols[targetIndex].ClassInfo!;
+                if (target.InterfaceSlotCount == 0) continue;
+                Array.Copy(table, source.InterfaceSlotOffset, table, target.InterfaceSlotOffset, target.InterfaceSlotCount);
+            }
+        }
+    }
+
+    private static int[] BuildReferenceSlots(MethodSymbol method, MiniCLR.Core.Bytecode.MethodBody? body)
+    {
+        var slots = new HashSet<int>(body?.ReferenceSlots ?? Array.Empty<int>());
+        var slot = method.ReceiverSlotCount;
+        if (!method.IsStatic)
+        {
+            slots.UnionWith(method.DeclaringType.Type.ReferenceSlotOffsets);
+        }
+
+        foreach (var parameter in method.Parameters)
+        {
+            foreach (var offset in parameter.Type.ReferenceSlotOffsets)
+            {
+                slots.Add(slot + offset);
+            }
+
+            slot += parameter.Type.SlotCount;
+        }
+
+        return slots.Order().ToArray();
     }
 
     /// <summary>静态槽位 → "类名.字段名"。</summary>

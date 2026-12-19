@@ -209,11 +209,38 @@ public sealed class Parser
         var start = Current.Span;
         var types = new List<TypeDeclaration>();
         var statements = new List<Statement>();
+        var topLevelFunctions = new List<MethodDeclaration>();
+        var imports = new List<string>();
 
         while (!Check(TokenKind.EndOfFile))
         {
             var before = _index;
-            if (IsTypeDeclarationStart())
+            if (Match(TokenKind.KwUsing))
+            {
+                try
+                {
+                    var name = Expect(TokenKind.Identifier, "命名空间名").Text;
+                    while (Match(TokenKind.Dot)) name += "." + Expect(TokenKind.Identifier, "命名空间名").Text;
+                    Expect(TokenKind.Semicolon, "分号");
+                    if (!imports.Contains(name, StringComparer.Ordinal)) imports.Add(name);
+                }
+                catch (ParseFailedException)
+                {
+                    SynchronizeStatement();
+                }
+            }
+            else if (Check(TokenKind.KwNamespace))
+            {
+                try
+                {
+                    ParseNamespace(types, null);
+                }
+                catch (ParseFailedException)
+                {
+                    SynchronizeTopLevel();
+                }
+            }
+            else if (IsTypeDeclarationStart())
             {
                 try
                 {
@@ -226,14 +253,16 @@ public sealed class Parser
             }
             else
             {
-                // MiniCLR 不支持顶层函数：`int f(int a) { ... }` 这类写法给出明确提示。
                 if (LooksLikeTopLevelFunction())
                 {
-                    Report(
-                        DiagnosticCodes.ExpectedToken,
-                        "MiniCLR 不支持顶层函数，请把方法定义在类中（例如 class Program { ... }）。",
-                        Current.Span);
-                    SynchronizeStatement();
+                    try
+                    {
+                        topLevelFunctions.Add(ParseTopLevelFunction());
+                    }
+                    catch (ParseFailedException)
+                    {
+                        SynchronizeStatement();
+                    }
                     continue;
                 }
 
@@ -258,7 +287,70 @@ public sealed class Parser
             }
         }
 
-        return new ProgramNode { Types = types, TopLevelStatements = statements, Span = start.To(Current.Span) };
+        if (topLevelFunctions.Count > 0)
+        {
+            types.Insert(0, new TypeDeclaration
+            {
+                Name = ProgramTypeNames.TopLevelFunctions,
+                Members = topLevelFunctions,
+                Span = topLevelFunctions[0].Span.To(topLevelFunctions[^1].Span),
+            });
+        }
+
+        return new ProgramNode { Types = types, TopLevelStatements = statements, Imports = imports, Span = start.To(Current.Span) };
+    }
+
+    private void ParseNamespace(List<TypeDeclaration> types, string? parentNamespace)
+    {
+        Expect(TokenKind.KwNamespace, "namespace");
+        var name = Expect(TokenKind.Identifier, "命名空间名").Text;
+        while (Match(TokenKind.Dot))
+        {
+            name += "." + Expect(TokenKind.Identifier, "命名空间名").Text;
+        }
+
+        var fullName = parentNamespace is null ? name : parentNamespace + "." + name;
+        Expect(TokenKind.LeftBrace, "左花括号");
+        while (!Check(TokenKind.RightBrace) && !Check(TokenKind.EndOfFile))
+        {
+            if (Check(TokenKind.KwNamespace))
+            {
+                ParseNamespace(types, fullName);
+            }
+            else if (IsTypeDeclarationStart())
+            {
+                types.Add(ParseTypeDeclaration(fullName));
+            }
+            else
+            {
+                Report(DiagnosticCodes.ExpectedToken, "命名空间中应声明类型或子命名空间。", Current.Span);
+                throw new ParseFailedException();
+            }
+        }
+
+        Expect(TokenKind.RightBrace, "右花括号");
+    }
+
+    private MethodDeclaration ParseTopLevelFunction()
+    {
+        var start = Current.Span;
+        var returnType = ParseTypeReference();
+        var name = Expect(TokenKind.Identifier, "顶层函数名");
+        var typeParameters = ParseTypeParameters();
+        var parameters = ParseParameters();
+        var constraints = ParseGenericConstraints();
+        var body = ParseBlock();
+        return new MethodDeclaration
+        {
+            Name = name.Text,
+            IsStatic = true,
+            ReturnType = returnType,
+            TypeParameters = typeParameters,
+            TypeConstraints = constraints,
+            Parameters = parameters,
+            Body = body,
+            Span = start.To(body.Span),
+        };
     }
 
     private void SynchronizeTopLevel()
@@ -288,7 +380,7 @@ public sealed class Parser
             i++;
         }
 
-        return Peek(i).Kind is TokenKind.KwClass or TokenKind.KwInterface;
+        return Peek(i).Kind is TokenKind.KwClass or TokenKind.KwInterface or TokenKind.KwEnum or TokenKind.KwDelegate or TokenKind.KwStruct;
     }
 
     private static bool IsModifier(TokenKind kind) =>
@@ -338,16 +430,25 @@ public sealed class Parser
         return visibility;
     }
 
-    private TypeDeclaration ParseTypeDeclaration()
+    private TypeDeclaration ParseTypeDeclaration(string? namespaceName = null)
     {
         var start = Current.Span;
         var visibility = ParseVisibility(allowProtected: false, out _);
+        if (Match(TokenKind.KwEnum))
+        {
+            return ParseEnumDeclaration(start, visibility, namespaceName);
+        }
+        if (Match(TokenKind.KwDelegate))
+        {
+            return ParseDelegateDeclaration(start, visibility, namespaceName);
+        }
         var isInterface = false;
-        if (Match(TokenKind.KwInterface))
+        var isStruct = Match(TokenKind.KwStruct);
+        if (!isStruct && Match(TokenKind.KwInterface))
         {
             isInterface = true;
         }
-        else if (!Match(TokenKind.KwClass))
+        else if (!isStruct && !Match(TokenKind.KwClass))
         {
             Report(DiagnosticCodes.ExpectedToken, "应为 class 或 interface。", Current.Span);
             throw new ParseFailedException();
@@ -357,22 +458,8 @@ public sealed class Parser
         _declaringTypeName = nameToken.Text;
         _declaringTypeIsClass = !isInterface;
 
-        // 泛型类型参数：class Box<T> / class Pair<K, V>
-        var typeParameters = new List<string>();
-        if (Match(TokenKind.Less))
-        {
-            do
-            {
-                typeParameters.Add(Expect(TokenKind.Identifier, "类型参数名").Text);
-            }
-            while (Match(TokenKind.Comma));
-
-            if (!MatchGreater())
-            {
-                Report(DiagnosticCodes.ExpectedToken, "应为 '>' 结束类型参数列表，但遇到 " + Current.Describe() + "。", Current.Span);
-                throw new ParseFailedException();
-            }
-        }
+        var variances = isInterface ? new List<TypeParameterVariance>() : null;
+        var typeParameters = ParseTypeParameters(variances);
 
         TypeReference? baseClass = null;
         var interfaces = new List<TypeReference>();
@@ -405,6 +492,7 @@ public sealed class Parser
             }
         }
 
+        var typeConstraints = ParseGenericConstraints();
         Expect(TokenKind.LeftBrace, "左花括号");
         var members = new List<MemberDeclaration>();
         while (!Check(TokenKind.RightBrace) && !Check(TokenKind.EndOfFile))
@@ -433,14 +521,74 @@ public sealed class Parser
         Match(TokenKind.RightBrace);
         return new TypeDeclaration
         {
-            Name = nameToken.Text,
+            Name = namespaceName is null ? nameToken.Text : namespaceName + "." + nameToken.Text,
+            Namespace = namespaceName,
             Visibility = visibility,
             IsInterface = isInterface,
+            IsStruct = isStruct,
             TypeParameters = typeParameters,
+            TypeParameterVariances = variances is null ? Array.Empty<TypeParameterVariance>() : variances,
+            TypeConstraints = typeConstraints,
             BaseClass = baseClass,
             Interfaces = interfaces,
             Members = members,
             Span = start.To(end),
+        };
+    }
+
+    private TypeDeclaration ParseDelegateDeclaration(SourceSpan start, MemberVisibility visibility, string? namespaceName)
+    {
+        var returnType = ParseTypeReference();
+        var name = Expect(TokenKind.Identifier, "委托类型名");
+        var variances = new List<TypeParameterVariance>();
+        var typeParameters = ParseTypeParameters(variances);
+        var parameters = ParseParameters();
+        var typeConstraints = ParseGenericConstraints();
+        var end = Expect(TokenKind.Semicolon, "分号");
+        var span = start.To(end.Span);
+        return new TypeDeclaration
+        {
+            Name = namespaceName is null ? name.Text : namespaceName + "." + name.Text,
+            Namespace = namespaceName,
+            Visibility = visibility,
+            TypeParameters = typeParameters,
+            TypeParameterVariances = variances,
+            TypeConstraints = typeConstraints,
+            DelegateSignature = new MethodDeclaration
+            {
+                Name = name.Text,
+                ReturnType = returnType,
+                Parameters = parameters,
+                Span = span,
+            },
+            Span = span,
+        };
+    }
+
+    private TypeDeclaration ParseEnumDeclaration(SourceSpan start, MemberVisibility visibility, string? namespaceName)
+    {
+        var name = Expect(TokenKind.Identifier, "枚举名");
+        if (Match(TokenKind.Colon)) Expect(TokenKind.KwInt, "枚举基础类型 int");
+        Expect(TokenKind.LeftBrace, "左花括号");
+        var members = new List<EnumMemberDeclaration>();
+        while (!Check(TokenKind.RightBrace) && !Check(TokenKind.EndOfFile))
+        {
+            var member = Expect(TokenKind.Identifier, "枚举成员名");
+            var value = Match(TokenKind.Equal) ? ParseExpression() : null;
+            members.Add(new EnumMemberDeclaration { Name = member.Text, Value = value, Span = member.Span.To(value?.Span ?? member.Span) });
+            if (!Match(TokenKind.Comma)) break;
+        }
+
+        var end = Expect(TokenKind.RightBrace, "右花括号");
+        Match(TokenKind.Semicolon);
+        return new TypeDeclaration
+        {
+            Name = namespaceName is null ? name.Text : namespaceName + "." + name.Text,
+            Namespace = namespaceName,
+            Visibility = visibility,
+            IsEnum = true,
+            EnumMembers = members,
+            Span = start.To(end.Span),
         };
     }
 
@@ -491,20 +639,24 @@ public sealed class Parser
             var ctorName = Advance();
             var ctorParameters = ParseParameters();
 
-            // 构造函数初始化器：`: base(args)`（或 `: this(args)`，本语言暂不支持 this 链）。
-            IReadOnlyList<Expression>? baseCallArguments = null;
+            Expression? initializerTarget = null;
+            IReadOnlyList<Expression> initializerArguments = Array.Empty<Expression>();
             if (Match(TokenKind.Colon))
             {
-                if (Check(TokenKind.KwBase))
+                if (Match(TokenKind.KwBase))
                 {
-                    Advance();
-                    baseCallArguments = ParseArguments();
+                    initializerTarget = new BaseConstructorCallExpression { Span = start };
+                }
+                else if (Match(TokenKind.KwThis))
+                {
+                    initializerTarget = new ThisConstructorCallExpression { Span = start };
                 }
                 else
                 {
-                    Report(DiagnosticCodes.UnexpectedToken, "构造函数初始化器只支持 base(...)。", Current.Span);
+                    Report(DiagnosticCodes.UnexpectedToken, "构造函数初始化器应为 base(...) 或 this(...)。", Current.Span);
                     throw new ParseFailedException();
                 }
+                initializerArguments = ParseArguments();
             }
 
             BlockStatement? ctorBody = null;
@@ -519,14 +671,14 @@ public sealed class Parser
             }
 
             var ctorStatements = new List<Statement>();
-            if (baseCallArguments is not null)
+            if (initializerTarget is not null)
             {
                 ctorStatements.Add(new ExpressionStatement
                 {
                     Expression = new CallExpression
                     {
-                        Callee = new BaseConstructorCallExpression { Span = start },
-                        Arguments = baseCallArguments,
+                        Callee = initializerTarget,
+                        Arguments = initializerArguments,
                         Span = start,
                     },
                     Span = start,
@@ -553,10 +705,13 @@ public sealed class Parser
 
         var type = ParseTypeReference();
 
-        if (Check(TokenKind.Identifier) && Peek().Kind == TokenKind.LeftParen)
+        if (Check(TokenKind.Identifier) &&
+            (Peek().Kind == TokenKind.LeftParen || Peek().Kind == TokenKind.Less))
         {
             var nameToken = Advance();
+            var methodTypeParameters = ParseTypeParameters();
             var parameters = ParseParameters();
+            var methodConstraints = ParseGenericConstraints();
             BlockStatement? body = null;
             if (inInterface)
             {
@@ -580,6 +735,8 @@ public sealed class Parser
                 IsVirtual = isVirtual,
                 IsOverride = isOverride,
                 ReturnType = type,
+                TypeParameters = methodTypeParameters,
+                TypeConstraints = methodConstraints,
                 Parameters = parameters,
                 Body = body,
                 Span = start.To(Current.Span),
@@ -732,6 +889,44 @@ public sealed class Parser
         return parameters;
     }
 
+    private IReadOnlyList<GenericConstraint> ParseGenericConstraints()
+    {
+        var result = new List<GenericConstraint>();
+        while (Check(TokenKind.Identifier) && Current.Text == "where")
+        {
+            Advance();
+            var parameter = Expect(TokenKind.Identifier, "类型参数名");
+            Expect(TokenKind.Colon, "冒号");
+            do
+            {
+                var start = Current.Span;
+                GenericConstraintKind kind;
+                TypeReference? requiredType = null;
+                if (Match(TokenKind.KwClass)) kind = GenericConstraintKind.ReferenceType;
+                else if (Match(TokenKind.KwStruct))
+                {
+                    kind = GenericConstraintKind.ValueType;
+                }
+                else if (Match(TokenKind.KwNew))
+                {
+                    Expect(TokenKind.LeftParen, "左圆括号");
+                    Expect(TokenKind.RightParen, "右圆括号");
+                    kind = GenericConstraintKind.Constructor;
+                }
+                else
+                {
+                    requiredType = ParseTypeReference();
+                    kind = GenericConstraintKind.BaseType;
+                }
+
+                result.Add(new GenericConstraint { ParameterName = parameter.Text, Kind = kind, RequiredType = requiredType, Span = start });
+            }
+            while (Match(TokenKind.Comma));
+        }
+
+        return result;
+    }
+
     private TypeReference ParseTypeReference()
     {
         var start = Current.Span;
@@ -755,15 +950,21 @@ public sealed class Parser
         else if (Check(TokenKind.Identifier))
         {
             var nameToken = Advance();
+            var qualifiedName = nameToken.Text;
+            while (Match(TokenKind.Dot))
+            {
+                qualifiedName += "." + Expect(TokenKind.Identifier, "类型名").Text;
+            }
+
             if (Check(TokenKind.Less))
             {
                 // 泛型实参：Box<int> / Pair<int, string> / Box<Box<int>>
                 var typeArguments = ParseTypeArguments();
-                result = new TypeReference { Name = nameToken.Text, TypeArguments = typeArguments, Span = start.To(Current.Span) };
+                result = new TypeReference { Name = qualifiedName, TypeArguments = typeArguments, Span = start.To(Current.Span) };
             }
             else
             {
-                result = new TypeReference { Name = nameToken.Text, Span = start.To(nameToken.Span) };
+                result = new TypeReference { Name = qualifiedName, Span = start.To(Current.Span) };
             }
         }
         else
@@ -887,7 +1088,7 @@ public sealed class Parser
 
     /// <summary>
     /// 是否为「顶层函数声明」的形态：`类型名 名称 ( ... )`。
-    /// 用于给出比「应为分号」更明确的诊断。
+    /// 可包含数组或限定名称的返回类型，以及方法级类型参数。
     /// </summary>
     private bool LooksLikeTopLevelFunction()
     {
@@ -898,7 +1099,42 @@ public sealed class Parser
             return false;
         }
 
-        return Peek().Kind == TokenKind.Identifier && Peek(2).Kind == TokenKind.LeftParen;
+        var offset = 1;
+        while (Peek(offset).Kind == TokenKind.Dot && Peek(offset + 1).Kind == TokenKind.Identifier)
+        {
+            offset += 2;
+        }
+
+        if (Peek(offset).Kind == TokenKind.Less)
+        {
+            if (!SkipTypeArgumentList(ref offset)) return false;
+        }
+
+        if (Peek(offset).Kind == TokenKind.LeftBracket && Peek(offset + 1).Kind == TokenKind.RightBracket)
+        {
+            offset += 2;
+        }
+
+        if (Peek(offset).Kind != TokenKind.Identifier) return false;
+        offset++;
+        if (Peek(offset).Kind == TokenKind.Less && !SkipTypeArgumentList(ref offset)) return false;
+        return Peek(offset).Kind == TokenKind.LeftParen;
+    }
+
+    private bool SkipTypeArgumentList(ref int offset)
+    {
+        var depth = 0;
+        do
+        {
+            var kind = Peek(offset++).Kind;
+            if (kind == TokenKind.Less) depth++;
+            else if (kind == TokenKind.Greater) depth--;
+            else if (kind == TokenKind.GreaterGreater) depth -= 2;
+            else if (kind is TokenKind.EndOfFile or TokenKind.Semicolon or TokenKind.LeftBrace or TokenKind.RightBrace) return false;
+        }
+        while (depth > 0);
+
+        return depth == 0;
     }
 
     private bool LooksLikeDeclaration()
@@ -915,6 +1151,24 @@ public sealed class Parser
         if (!isTypeKeyword && kind != TokenKind.Identifier)
         {
             return false;
+        }
+
+        if (kind == TokenKind.Identifier && Peek().Kind == TokenKind.Dot)
+        {
+            var offset = 1;
+            while (Peek(offset).Kind == TokenKind.Dot && Peek(offset + 1).Kind == TokenKind.Identifier)
+            {
+                offset += 2;
+            }
+
+            if (Peek(offset).Kind == TokenKind.Less && !SkipTypeArgumentList(ref offset)) return false;
+
+            if (Peek(offset).Kind == TokenKind.LeftBracket && Peek(offset + 1).Kind == TokenKind.RightBracket)
+            {
+                offset += 2;
+            }
+
+            return Peek(offset).Kind == TokenKind.Identifier;
         }
 
         // 数组类型声明：`int[] a = ...`，类型名后跟 `[` `]`，再跟变量名。
@@ -1270,6 +1524,7 @@ public sealed class Parser
 
     private Expression ParseExpression()
     {
+        if (LooksLikeLambda()) return ParseLambda();
         var left = ParseTernary();
         var assignment = Current.Kind switch
         {
@@ -1306,6 +1561,56 @@ public sealed class Parser
         };
     }
 
+    private bool LooksLikeLambda()
+    {
+        if (Check(TokenKind.Identifier) && Peek().Kind == TokenKind.FatArrow) return true;
+        if (!Check(TokenKind.LeftParen)) return false;
+        for (var index = _index + 1; index < _tokens.Count; index++)
+        {
+            var kind = _tokens[index].Kind;
+            if (kind == TokenKind.RightParen)
+                return index + 1 < _tokens.Count && _tokens[index + 1].Kind == TokenKind.FatArrow;
+            if (kind is TokenKind.LeftParen or TokenKind.EndOfFile or TokenKind.Semicolon) return false;
+        }
+        return false;
+    }
+
+    private Expression ParseLambda()
+    {
+        var start = Current.Span;
+        var parameters = new List<LambdaParameter>();
+        if (Match(TokenKind.LeftParen))
+        {
+            if (!Check(TokenKind.RightParen))
+            {
+                do
+                {
+                    var parameterStart = Current.Span;
+                    TypeReference? type = null;
+                    if (!(Check(TokenKind.Identifier) && Peek().Kind is TokenKind.Comma or TokenKind.RightParen))
+                        type = ParseTypeReference();
+                    var name = Expect(TokenKind.Identifier, "Lambda 参数名");
+                    parameters.Add(new LambdaParameter { Name = name.Text, Type = type, Span = parameterStart.To(name.Span) });
+                }
+                while (Match(TokenKind.Comma));
+            }
+            Expect(TokenKind.RightParen, "右圆括号");
+        }
+        else
+        {
+            var name = Expect(TokenKind.Identifier, "Lambda 参数名");
+            parameters.Add(new LambdaParameter { Name = name.Text, Span = name.Span });
+        }
+        Expect(TokenKind.FatArrow, "Lambda 箭头 =>");
+        if (Check(TokenKind.LeftBrace))
+        {
+            var body = ParseBlock();
+            return new LambdaExpression { Parameters = parameters, BlockBody = body, Span = start.To(body.Span) };
+        }
+        var expression = ParseExpression();
+        return new LambdaExpression { Parameters = parameters, ExpressionBody = expression, Span = start.To(expression.Span) };
+    }
+
     private Expression ParseTernary()
     {
         var condition = ParseBinary(1);
@@ -1314,14 +1619,11 @@ public sealed class Parser
             return condition;
         }
 
-        // MiniCLR 不提供三元运算符。为了让错误恢复继续解析后面的内容，
-        // 这里仍然完整解析两侧表达式，然后报告诊断（编译不会继续）。
         Advance();
         var whenTrue = ParseExpression();
         Expect(TokenKind.Colon, "冒号");
         var whenFalse = ParseExpression();
         var span = condition.Span.To(whenFalse.Span);
-        Report(DiagnosticCodes.UnexpectedToken, "MiniCLR 不支持三元运算符，请改用 if/else 语句。", span);
         return new ConditionalExpression
         {
             Condition = condition,
@@ -1417,6 +1719,17 @@ public sealed class Parser
                     var args = ParseArguments();
                     expression = new CallExpression { Callee = expression, Arguments = args, Span = expression.Span.To(Current.Span) };
                     break;
+                case TokenKind.Less when IsCallTypeArgumentsAhead():
+                    var typeArguments = ParseTypeArguments();
+                    var callArgs = ParseArguments();
+                    expression = new CallExpression
+                    {
+                        Callee = expression,
+                        TypeArguments = typeArguments,
+                        Arguments = callArgs,
+                        Span = expression.Span.To(Current.Span),
+                    };
+                    break;
                 case TokenKind.Dot:
                     Advance();
                     var nameToken = Expect(TokenKind.Identifier, "成员名");
@@ -1482,6 +1795,56 @@ public sealed class Parser
         return arguments;
     }
 
+    private bool IsCallTypeArgumentsAhead()
+    {
+        var index = _index;
+        if (_tokens[index].Kind != TokenKind.Less) return false;
+        var depth = 0;
+        while (index < _tokens.Count)
+        {
+            var kind = _tokens[index].Kind;
+            if (kind == TokenKind.Less) depth++;
+            else if (kind == TokenKind.Greater) depth--;
+            else if (kind == TokenKind.GreaterGreater) depth -= 2;
+            index++;
+            if (depth <= 0) return index < _tokens.Count && _tokens[index].Kind == TokenKind.LeftParen;
+        }
+        return false;
+    }
+
+    private IReadOnlyList<string> ParseTypeParameters(List<TypeParameterVariance>? variances = null)
+    {
+        var parameters = new List<string>();
+        if (!Match(TokenKind.Less)) return parameters;
+        do
+        {
+            if (variances is not null)
+            {
+                var variance = TypeParameterVariance.Invariant;
+                if (Match(TokenKind.KwIn))
+                    variance = TypeParameterVariance.Contravariant;
+                else if (Check(TokenKind.Identifier) && Current.Text == "out" && Peek().Kind == TokenKind.Identifier)
+                {
+                    Advance();
+                    variance = TypeParameterVariance.Covariant;
+                }
+                variances.Add(variance);
+            }
+            parameters.Add(Expect(TokenKind.Identifier, "类型参数名").Text);
+        }
+        while (Match(TokenKind.Comma));
+        if (!MatchGreater())
+        {
+            Report(DiagnosticCodes.ExpectedToken, "应为 '>' 结束类型参数列表。", Current.Span);
+            throw new ParseFailedException();
+        }
+        if (variances is not null && variances.All(variance => variance == TypeParameterVariance.Invariant))
+        {
+            variances.Clear();
+        }
+        return parameters;
+    }
+
     private Expression ParsePrimary()
     {
         var token = Current;
@@ -1496,6 +1859,8 @@ public sealed class Parser
             case TokenKind.StringLiteral:
                 Advance();
                 return new StringLiteralExpression { Value = token.Text, Span = token.Span };
+            case TokenKind.InterpolatedStringStart:
+                return ParseInterpolatedString();
             case TokenKind.CharLiteral:
                 Advance();
                 return new CharLiteralExpression { Value = (char)token.IntValue, Span = token.Span };
@@ -1525,6 +1890,28 @@ public sealed class Parser
                 Report(DiagnosticCodes.UnexpectedToken, "应为表达式，但遇到 " + token.Describe() + "。", token.Span);
                 throw new ParseFailedException();
         }
+    }
+
+    private Expression ParseInterpolatedString()
+    {
+        var start = Expect(TokenKind.InterpolatedStringStart, "插值字符串");
+        var parts = new List<Expression>();
+        while (!Check(TokenKind.InterpolatedStringEnd) && !Check(TokenKind.EndOfFile))
+        {
+            if (Check(TokenKind.InterpolatedStringText))
+            {
+                var text = Advance();
+                parts.Add(new StringLiteralExpression { Value = text.Text, Span = text.Span });
+                continue;
+            }
+
+            Expect(TokenKind.LeftBrace, "左花括号");
+            parts.Add(ParseExpression());
+            Expect(TokenKind.RightBrace, "右花括号");
+        }
+
+        var end = Expect(TokenKind.InterpolatedStringEnd, "插值字符串结束引号");
+        return new InterpolatedStringExpression { Parts = parts, Span = start.Span.To(end.Span) };
     }
 
     private Expression ParseNew()

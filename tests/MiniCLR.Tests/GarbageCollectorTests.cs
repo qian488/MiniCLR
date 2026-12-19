@@ -459,6 +459,38 @@ public class GarbageCollectorTests
     }
 
     [Test]
+    public void StructArrayReferenceOffsetsPreserveOnlyReferencedFields()
+    {
+        var memory = new ManagedMemory();
+        var collector = new MarkSweepCollector(memory);
+        var type = memory.Layouts.Add(new TypeLayout
+        {
+            Name = "Pair[]",
+            DataSlots = 0,
+            ReferenceSlots = [],
+            ArrayElementSlotCount = 3,
+            ArrayElementReferenceSlots = [1, 2],
+        });
+        var array = memory.NewArray(type, 2, 3);
+        var falseRoot = memory.NewObject(-1, 0);
+        var first = memory.NewObject(-1, 0);
+        var second = memory.NewObject(-1, 0);
+        var third = memory.NewObject(-1, 0);
+        memory.Heap.SetSlot(array, HeapLayout.HeaderSlots, falseRoot.Index);
+        memory.Heap.SetSlot(array, HeapLayout.HeaderSlots + 1, first.Index);
+        memory.Heap.SetSlot(array, HeapLayout.HeaderSlots + 2, second.Index);
+        memory.Heap.SetSlot(array, HeapLayout.HeaderSlots + 4, third.Index);
+        var roots = new TestRoots();
+        roots.Handles.Add(array.Index);
+
+        Assert.That(collector.Collect(roots), Is.EqualTo(1));
+        Assert.That(memory.Heap.IsAlive(falseRoot), Is.False);
+        Assert.That(memory.Heap.IsAlive(first), Is.True);
+        Assert.That(memory.Heap.IsAlive(second), Is.True);
+        Assert.That(memory.Heap.IsAlive(third), Is.True);
+    }
+
+    [Test]
     public void ObjectsReferencedOnlyByArraysSurviveCollection()
     {
         var output = new StringWriter();
