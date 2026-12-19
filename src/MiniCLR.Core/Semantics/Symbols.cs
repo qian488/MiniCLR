@@ -132,6 +132,9 @@ public sealed class ParameterSymbol
 
     /// <summary>源码位置。</summary>
     public SourceSpan Span { get; }
+
+    /// <summary>是否为 params 可变参数（调用时允许多传并打包为数组）。</summary>
+    public bool IsParams { get; internal set; }
 }
 
 /// <summary>字段元数据。</summary>
@@ -290,11 +293,11 @@ public enum ClassKind
 /// <summary>类型元数据（类与接口共用）。</summary>
 public sealed class ClassInfo
 {
-    internal ClassInfo(string name, ClassKind kind, TypeSymbol type)
+    internal ClassInfo(string name, ClassKind kind)
     {
         Name = name;
         Kind = kind;
-        Type = type;
+        Type = TypeSymbol.CreateClassType(this);
     }
 
     /// <summary>类型名。</summary>
@@ -346,6 +349,9 @@ public sealed class ClassInfo
     /// <summary>接口方法声明（仅接口）。</summary>
     public IReadOnlyList<InterfaceMethodSymbol> InterfaceMethods { get; internal set; } = Array.Empty<InterfaceMethodSymbol>();
 
+    /// <summary>已验证的接口槽位与其实现方法。</summary>
+    public IReadOnlyDictionary<int, MethodSymbol>? InterfaceImplementations { get; internal set; }
+
     /// <summary>实例数据槽数（对象头之后）。</summary>
     public int InstanceSlotCount { get; internal set; }
 
@@ -385,6 +391,25 @@ public sealed class ClassInfo
     /// <summary>查找本类型声明的方法（不查基类）。</summary>
     public MethodSymbol? FindDeclaredMethod(string name) =>
         Methods.TryGetValue(name, out var method) ? method : null;
+
+    internal InterfaceMethodSymbol? FindInterfaceMethod(string name, int parameterCount)
+    {
+        var method = FindDeclaredContract(this);
+        foreach (var iface in AllInterfaces)
+        {
+            if (method is not null)
+            {
+                break;
+            }
+
+            method = FindDeclaredContract(iface);
+        }
+
+        return method;
+
+        InterfaceMethodSymbol? FindDeclaredContract(ClassInfo iface) => iface.InterfaceMethods.FirstOrDefault(
+            contract => contract.Name == name && contract.Parameters.Count == parameterCount);
+    }
 
     /// <summary>沿继承链查找方法；若提供参数个数，则只匹配该参数个数的重载。</summary>
     public MethodSymbol? FindMethodInHierarchy(string name, int? parameterCount = null)

@@ -267,7 +267,7 @@ public enum OpCode : byte
     IsInst = 72,
 
     // ------------------------------------------------------------------ 异常 ------------------------------------------------------------------
-    /// <summary>结束 finally 块：若有挂起异常则重新抛出，否则继续。</summary>
+    /// <summary>结束 finally 块，恢复挂起的分支或异常传播。</summary>
     EndFinally = 73,
 
     /// <summary>抛出指定的内置运行时异常（操作数为 RuntimeExceptionKind）。</summary>
@@ -288,6 +288,9 @@ public enum OpCode : byte
 
     /// <summary>字符串插值格式化（操作数为参数个数；栈上为模板、参数数组的各个元素）。</summary>
     StringFormat = 79,
+
+    /// <summary>跳转到相对目标，依次执行退出区间的 finally 处理块。</summary>
+    Leave = 80,
 }
 
 /// <summary>值种类（打印与类型识别）。</summary>

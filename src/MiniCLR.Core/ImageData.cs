@@ -10,10 +10,13 @@ namespace MiniCLR.Core.Bytecode;
 public sealed class ImageData
 {
     private readonly List<TypeSymbol> _typeInfos = new();
+    private readonly Dictionary<TypeSymbol, int> _typeIndex = new(ReferenceEqualityComparer.Instance);
     private readonly List<MethodSymbol> _methods = new();
     private readonly Dictionary<MethodSymbol, int> _methodIndex = new(ReferenceEqualityComparer.Instance);
     private readonly List<string> _strings = new();
+    private readonly Dictionary<string, int> _stringIndex = new(StringComparer.Ordinal);
     private readonly List<double> _doubles = new();
+    private readonly Dictionary<double, int> _doubleIndex = new();
 
     /// <summary>类型信息表（索引即运行时对象头中记录的类型索引）。</summary>
     public IReadOnlyList<TypeSymbol> TypeInfos => _typeInfos;
@@ -35,16 +38,15 @@ public sealed class ImageData
             return -1;
         }
 
-        for (var i = 0; i < _typeInfos.Count; i++)
+        if (_typeIndex.TryGetValue(type, out var index))
         {
-            if (ReferenceEquals(_typeInfos[i], type) || (_typeInfos[i].IsArray && type.IsArray && _typeInfos[i].ElementType == type.ElementType))
-            {
-                return i;
-            }
+            return index;
         }
 
+        index = _typeInfos.Count;
         _typeInfos.Add(type);
-        return _typeInfos.Count - 1;
+        _typeIndex.Add(type, index);
+        return index;
     }
 
     /// <summary>取得（或分配）方法索引。</summary>
@@ -67,27 +69,29 @@ public sealed class ImageData
     /// <summary>取得（或分配）字符串常量索引。</summary>
     public int GetStringIndex(string value)
     {
-        var index = _strings.IndexOf(value);
-        if (index >= 0)
+        if (_stringIndex.TryGetValue(value, out var index))
         {
             return index;
         }
 
+        index = _strings.Count;
         _strings.Add(value);
-        return _strings.Count - 1;
+        _stringIndex.Add(value, index);
+        return index;
     }
 
     /// <summary>取得（或分配）浮点常量索引。</summary>
     public int GetDoubleIndex(double value)
     {
-        var index = _doubles.FindIndex(d => d.Equals(value));
-        if (index >= 0)
+        if (_doubleIndex.TryGetValue(value, out var index))
         {
             return index;
         }
 
+        index = _doubles.Count;
         _doubles.Add(value);
-        return _doubles.Count - 1;
+        _doubleIndex.Add(value, index);
+        return index;
     }
 }
 

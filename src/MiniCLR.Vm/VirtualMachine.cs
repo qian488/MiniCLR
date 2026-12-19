@@ -21,11 +21,21 @@ public sealed partial class VirtualMachine : IGcRoots
     private readonly MarkSweepCollector _gc;
     private readonly CallStack _callStack = new();
     private readonly StaticStorage _statics;
+    private readonly int[] _staticInitializers;
 
     private int[] _stack;
     private int _sp;
     private int _peakSp;
     private long _instructionCount;
+    private int _nextStaticInitializer;
+    private bool _entryPending;
+    private ExecutionResult? _startupFailure;
+
+    /// <summary>
+    /// 最近一条带有源码行号的已取出指令。运行时异常可能弹出调用栈，
+    /// 因此在取指时保留行号，供构造诊断时使用。
+    /// </summary>
+    private int _lastInstructionSourceLine;
 
     /// <summary>
     /// 调试钩子：每条指令执行前回调；返回 true 表示请求暂停（解释循环立即返回）。
@@ -56,11 +66,13 @@ public sealed partial class VirtualMachine : IGcRoots
     {
         _image = image;
         _options = options ?? new VirtualMachineOptions();
-        _memory = new ManagedMemory(Math.Max(65536, _options.GcThresholdSlots));
+        ArgumentOutOfRangeException.ThrowIfNegative(_options.MaxStackSlots, nameof(VirtualMachineOptions.MaxStackSlots));
+        _memory = new ManagedMemory(Math.Min(4096, _options.GcThresholdSlots));
         _gc = new MarkSweepCollector(_memory, _options.GcThresholdSlots);
         _statics = new StaticStorage();
         _statics.EnsureCapacity(image.StaticSlotCount);
-        _stack = new int[Math.Max(256, _options.MaxStackSlots)];
+        _staticInitializers = image.StaticInitializers.Values.Distinct().Order().ToArray();
+        _stack = new int[Math.Min(256, _options.MaxStackSlots)];
         foreach (var type in image.Types)
         {
             _memory.Layouts.Add(new TypeLayout
@@ -101,17 +113,18 @@ public sealed partial class VirtualMachine : IGcRoots
 
     private void EnsureStack(int needed)
     {
-        if (_sp + needed <= _stack.Length)
+        if (needed <= _stack.Length - _sp)
         {
             return;
         }
 
-        if (_sp + needed > _options.MaxStackSlots)
+        if (needed > _options.MaxStackSlots - _sp)
         {
             throw new VmRuntimeException(RuntimeExceptionKind.StackOverflow, "求值栈溢出（超过 " + _options.MaxStackSlots + " 槽）。");
         }
 
-        Array.Resize(ref _stack, Math.Min(_options.MaxStackSlots, Math.Max(_stack.Length * 2, _sp + needed)));
+        var newCapacity = (int)Math.Min(_options.MaxStackSlots, Math.Max((long)_stack.Length * 2, _sp + needed));
+        Array.Resize(ref _stack, newCapacity);
     }
 
     private void PushSlot(int value)
@@ -122,10 +135,7 @@ public sealed partial class VirtualMachine : IGcRoots
         }
 
         _stack[_sp++] = value;
-        if (_sp > _peakSp)
-        {
-            _peakSp = _sp;
-        }
+        UpdatePeakStackDepth();
     }
 
     private int PopSlot() => _stack[--_sp];
@@ -139,6 +149,11 @@ public sealed partial class VirtualMachine : IGcRoots
 
         _stack[_sp++] = (int)(value & 0xFFFFFFFF);
         _stack[_sp++] = (int)(value >> 32);
+        UpdatePeakStackDepth();
+    }
+
+    private void UpdatePeakStackDepth()
+    {
         if (_sp > _peakSp)
         {
             _peakSp = _sp;
@@ -165,32 +180,6 @@ public sealed partial class VirtualMachine : IGcRoots
     private bool PopBool() => _stack[--_sp] != 0;
 
     private void PushBool(bool value) => PushSlot(value ? 1 : 0);
-
-    // ================================================================== 帧访问 ==================================================================
-
-    /// <summary>局部变量槽（帧基址 + 槽位）。</summary>
-    /// <summary>
-    /// 槽位读取。语义分析把 this、参数与局部变量统一编号（0 起连续分配，this 在 0，
-    /// 其次是参数，最后是局部变量），因此槽位是「帧基址 + 槽位」的绝对偏移：
-    /// 帧基址指向参数区与局部变量区交界处，参数位于基址之前，局部变量位于基址之后。
-    /// </summary>
-    /// <summary>
-    /// 帧基址：参数区起点 = LocalsBase - 绝对参数槽数。
-    /// 语义分析的槽位编号为 this(0)、参数、局部变量，与这一布局完全一致。
-    /// </summary>
-    private int SlotBase => Top.SlotBase;
-
-    private int GetLocal(int slot) => _stack[SlotBase + slot];
-
-    private void SetLocal(int slot, int value) => _stack[SlotBase + slot] = value;
-
-    /// <summary>参数槽（绝对槽位，this 为 0）。</summary>
-    private int GetArgument(int slot) => _stack[SlotBase + slot];
-
-    private void SetArgument(int slot, int value) => _stack[SlotBase + slot] = value;
-
-    /// <summary>this 槽位（实例方法槽位 0）。</summary>
-    private int GetThis() => _stack[SlotBase];
 
     // ================================================================== 类型关系 ==================================================================
 
@@ -278,8 +267,9 @@ public sealed partial class VirtualMachine : IGcRoots
     public int CollectGarbage()
     {
         var collected = _gc.Collect(this);
-        // GC 后把下一次触发阈值调整到当前存活大小的一倍以上，避免频繁停顿。
-        _gc.AutoCollectionThreshold = Math.Max(_options.GcThresholdSlots, _memory.Heap.HeapSize * 2);
+        // 下次回收至少达到配置阈值，堆高水位的两倍超过 int 范围时取上限。
+        var threshold = Math.Max(_options.GcThresholdSlots, (long)_memory.Heap.HeapSize * 2);
+        _gc.AutoCollectionThreshold = (int)Math.Min(int.MaxValue, threshold);
         return collected;
     }
 
@@ -312,6 +302,17 @@ public sealed partial class VirtualMachine : IGcRoots
         {
             yield return value;
         }
+
+        if (_pendingFinally is not null)
+        {
+            foreach (var continuation in _pendingFinally)
+            {
+                if (!continuation.Exception.IsNull)
+                {
+                    yield return continuation.Exception.Index;
+                }
+            }
+        }
     }
 
     // ================================================================== 执行入口 ==================================================================
@@ -319,42 +320,43 @@ public sealed partial class VirtualMachine : IGcRoots
     /// <summary>执行程序入口方法。</summary>
     public ExecutionResult Run()
     {
-        RunStaticInitializers();
+        if (_startupFailure is not null)
+        {
+            return _startupFailure;
+        }
 
-        var entry = _image.Methods[_image.EntryPointIndex];
-        PushFrame(entry, argumentSlots: 0, returnPc: -1, stackBase: 0, isEntry: true);
+        _entryPending = true;
         return Execute();
     }
 
     /// <summary>
-    /// 执行所有类型的静态初始化器（.cctor），每个只执行一次。
-    /// 简化策略：程序启动时按类型顺序全部执行；真实 CLR 是在首次访问类型前惰性执行。
+    /// 依次启动静态初始化器和入口，每个初始化器只启动一次。
+    /// 解释器退出后仍保留进度，以便调试暂停时从当前初始化器继续。
     /// </summary>
-    private void RunStaticInitializers()
+    private bool TryPushStartupFrame()
     {
-        if (_image.StaticInitializers.Count == 0)
+        if (!_entryPending)
         {
-            return;
+            return false;
         }
 
-        foreach (var (_, methodIndex) in _image.StaticInitializers.OrderBy(p => p.Value))
+        _lastInstructionSourceLine = 0;
+        if (_nextStaticInitializer < _staticInitializers.Length)
         {
-            if (!_staticInitializersRun.Add(methodIndex))
-            {
-                continue;
-            }
-
-            var method = _image.Methods[methodIndex];
-            PushFrame(method, argumentSlots: 0, returnPc: -1, stackBase: _sp, isEntry: false);
-            Execute();
+            var initializer = _image.Methods[_staticInitializers[_nextStaticInitializer]];
+            PushFrame(initializer, argumentSlots: 0, returnPc: -1, stackBase: _sp, isEntry: false);
+            _nextStaticInitializer++;
+            return true;
         }
+
+        var entry = _image.Methods[_image.EntryPointIndex];
+        PushFrame(entry, argumentSlots: 0, returnPc: -1, stackBase: 0, isEntry: true);
+        _entryPending = false;
+        return true;
     }
 
-    /// <summary>已经执行过的静态初始化器（方法索引）。</summary>
-    private readonly HashSet<int> _staticInitializersRun = new();
-
     /// <summary>从当前暂停位置继续执行（调试器使用；不再压入入口帧）。</summary>
-    public ExecutionResult Resume() => Execute();
+    public ExecutionResult Resume() => _startupFailure ?? Execute();
 
     private ExecutionResult Execute()
     {
@@ -404,7 +406,7 @@ public sealed partial class VirtualMachine : IGcRoots
         }
 
         stopwatch.Stop();
-        return new ExecutionResult
+        var result = new ExecutionResult
         {
             Success = success,
             Diagnostics = diagnostics,
@@ -414,6 +416,14 @@ public sealed partial class VirtualMachine : IGcRoots
             LiveObjects = _memory.Heap.LiveObjectCount,
             PeakStackSlots = _peakSp,
         };
+
+        if (!success && _entryPending)
+        {
+            _entryPending = false;
+            _startupFailure = result;
+        }
+
+        return result;
     }
 
     private Diagnostic CreateRuntimeDiagnostic(VmRuntimeException ex)
@@ -430,18 +440,13 @@ public sealed partial class VirtualMachine : IGcRoots
         return new Diagnostic(code, DiagnosticSeverity.Error, ex.Message, CurrentLocation(), CompilationStage.Execution);
     }
 
-    /// <summary>当前执行位置（行号取自当前帧的指令）。</summary>
-    private SourceSpan CurrentLocation()
-    {
-        if (_callStack.Count == 0)
-        {
-            return SourceSpan.None;
-        }
-
-        var frame = Top;
-        var line = frame.Method.GetLine(frame.Pc - 1);
-        return new SourceSpan(0, 0, Math.Max(1, line), 1);
-    }
+    /// <summary>
+    /// 当前执行位置：取指时记录最近一条指令的源码行。
+    /// 异常逐帧弹出后调用栈可能为空，因此不能依赖栈顶帧。
+    /// </summary>
+    private SourceSpan CurrentLocation() => _lastInstructionSourceLine > 0
+        ? new SourceSpan(0, 1, _lastInstructionSourceLine, 1)
+        : SourceSpan.None;
 
     /// <summary>调用栈快照（由内向外），用于异常报告与调试器。</summary>
     public IReadOnlyList<Frame> GetStackTrace()
@@ -457,10 +462,9 @@ public sealed partial class VirtualMachine : IGcRoots
 
     // ================================================================== 帧管理 ==================================================================
 
-    /// <summary>压入新帧；参数已由调用方压入求值栈。</summary>
     /// <summary>
-    /// 压入帧。调用方已把 [this, 参数..] 压入求值栈；这里在其上方再压入局部变量区（清零）。
-    /// Frame.LocalsBase 指向参数区起点，因此槽位 s 的绝对地址是 LocalsBase + s。
+    /// 压入帧时，在已有参数上方预留并清零局部变量区。
+    /// SlotBase 指向参数区起点，LocalsBase 指向局部变量区起点。
     /// </summary>
     private void PushFrame(ExecutableMethod method, int argumentSlots, int returnPc, int stackBase, bool isEntry)
     {
@@ -470,11 +474,13 @@ public sealed partial class VirtualMachine : IGcRoots
         }
 
         var localsBase = _sp;
-        var slotBase = localsBase - argumentSlots;
-        EnsureStack(method.LocalSlotCount);
-        for (var i = 0; i < method.LocalSlotCount; i++)
+        var localSlots = method.LocalSlotCount;
+        if (localSlots > 0)
         {
-            _stack[_sp++] = 0;
+            EnsureStack(localSlots);
+            Array.Clear(_stack, localsBase, localSlots);
+            _sp += localSlots;
+            UpdatePeakStackDepth();
         }
 
         _callStack.Push(new Frame

@@ -12,15 +12,6 @@ namespace MiniCLR.Core.Semantics;
 /// </summary>
 public static class BuiltInLibrary
 {
-    /// <summary>
-    /// string 的方法声明（含重载）。方法表以「方法名/参数个数」为键，保证唯一。
-    /// </summary>
-    private static readonly Dictionary<string, MethodSymbol> StringMethods = new(StringComparer.Ordinal);
-
-    /// <summary>取得 string 的内建方法（如 <c>string.Substring/2</c>）。</summary>
-    internal static MethodSymbol StringMethod(string name, int parameterCount) =>
-        StringMethods[name + "/" + parameterCount];
-
     /// <summary>取得类型（含基类）可用的构造函数。</summary>
     internal static MethodSymbol? FindBaseConstructor(ClassInfo baseType)
     {
@@ -36,22 +27,9 @@ public static class BuiltInLibrary
     }
 
     /// <summary>声明内建类型的方法（在创建 object / string / exception 之后调用）。</summary>
-    internal static void DeclareMethods(Compilation compilation, ClassInfo objectType, ClassInfo stringType, ClassInfo exceptionType)
+    internal static void DeclareMethods(Compilation compilation, ClassInfo stringType, ClassInfo exceptionType)
     {
-        _ = objectType;
-
-        MethodSymbol Declare(ClassInfo owner, string name, TypeSymbol returnType, IntrinsicKind kind, params (string Name, TypeSymbol Type)[] parameters)
-        {
-            var symbol = new MethodSymbol(owner, name, returnType, isStatic: true)
-            {
-                Parameters = parameters.Select(p => new ParameterSymbol(p.Name, p.Type, SourceSpan.None)).ToList(),
-                Span = SourceSpan.None,
-                Intrinsic = kind,
-            };
-
-            compilation.AddMethod(owner.Name + "." + name + "/" + parameters.Length, symbol);
-            return symbol;
-        }
+        var text = stringType.Type;
 
         // ---- exception ----
         var exceptionMethodTable = new Dictionary<string, MethodSymbol>(StringComparer.Ordinal);
@@ -68,9 +46,9 @@ public static class BuiltInLibrary
             return symbol;
         }
 
-        var exceptionCtor = DeclareException(MethodSymbol.ConstructorName, TypeSymbol.Void, IntrinsicKind.ExceptionConstructor, ("message", TypeSymbol.String));
+        var exceptionCtor = DeclareException(MethodSymbol.ConstructorName, TypeSymbol.Void, IntrinsicKind.ExceptionConstructor, ("message", text));
         exceptionType.Constructor = exceptionCtor;
-        DeclareException("Message", TypeSymbol.String, IntrinsicKind.ExceptionMessage);
+        DeclareException("Message", text, IntrinsicKind.ExceptionMessage);
         exceptionType.Methods = exceptionMethodTable;
 
         // ---- string ----
@@ -84,24 +62,23 @@ public static class BuiltInLibrary
                 Intrinsic = kind,
             };
             stringMethodTable[name] = symbol;
-            StringMethods[name + "/" + parameters.Length] = symbol;
             compilation.AddMethod("string." + name + "/" + parameters.Length, symbol);
             return symbol;
         }
 
         DeclareString("Length", TypeSymbol.Int, IntrinsicKind.StringLength);
-        DeclareString("IsNullOrEmpty", TypeSymbol.Bool, IntrinsicKind.StringIsNullOrEmpty, ("value", TypeSymbol.String));
-        DeclareString("Substring", TypeSymbol.String, IntrinsicKind.StringSubstring1, ("start", TypeSymbol.Int));
-        DeclareString("Substring", TypeSymbol.String, IntrinsicKind.StringSubstring2, ("start", TypeSymbol.Int), ("length", TypeSymbol.Int));
-        DeclareString("ToUpper", TypeSymbol.String, IntrinsicKind.StringToUpper);
-        DeclareString("ToLower", TypeSymbol.String, IntrinsicKind.StringToLower);
-        DeclareString("Trim", TypeSymbol.String, IntrinsicKind.StringTrim);
-        DeclareString("IndexOf", TypeSymbol.Int, IntrinsicKind.StringIndexOf, ("value", TypeSymbol.String));
-        DeclareString("Contains", TypeSymbol.Bool, IntrinsicKind.StringContains, ("value", TypeSymbol.String));
-        DeclareString("StartsWith", TypeSymbol.Bool, IntrinsicKind.StringStartsWith, ("value", TypeSymbol.String));
-        DeclareString("EndsWith", TypeSymbol.Bool, IntrinsicKind.StringEndsWith, ("value", TypeSymbol.String));
-        DeclareString("Replace", TypeSymbol.String, IntrinsicKind.StringReplace, ("oldValue", TypeSymbol.String), ("newValue", TypeSymbol.String));
-        DeclareString("Split", TypeSymbol.MakeArray(TypeSymbol.String), IntrinsicKind.StringSplit, ("separator", TypeSymbol.Char));
+        DeclareString("IsNullOrEmpty", TypeSymbol.Bool, IntrinsicKind.StringIsNullOrEmpty, ("value", text));
+        DeclareString("Substring", text, IntrinsicKind.StringSubstring1, ("start", TypeSymbol.Int));
+        DeclareString("Substring", text, IntrinsicKind.StringSubstring2, ("start", TypeSymbol.Int), ("length", TypeSymbol.Int));
+        DeclareString("ToUpper", text, IntrinsicKind.StringToUpper);
+        DeclareString("ToLower", text, IntrinsicKind.StringToLower);
+        DeclareString("Trim", text, IntrinsicKind.StringTrim);
+        DeclareString("IndexOf", TypeSymbol.Int, IntrinsicKind.StringIndexOf, ("value", text));
+        DeclareString("Contains", TypeSymbol.Bool, IntrinsicKind.StringContains, ("value", text));
+        DeclareString("StartsWith", TypeSymbol.Bool, IntrinsicKind.StringStartsWith, ("value", text));
+        DeclareString("EndsWith", TypeSymbol.Bool, IntrinsicKind.StringEndsWith, ("value", text));
+        DeclareString("Replace", text, IntrinsicKind.StringReplace, ("oldValue", text), ("newValue", text));
+        DeclareString("Split", TypeSymbol.MakeArray(text), IntrinsicKind.StringSplit, ("separator", TypeSymbol.Char));
 
         stringType.Methods = stringMethodTable;
     }
@@ -110,7 +87,7 @@ public static class BuiltInLibrary
     internal static void DeclareGeneratedMethods(Compilation compilation)
     {
         var root = compilation.ObjectType;
-        var generated = new Dictionary<string, MethodSymbol>(StringComparer.Ordinal);
+        var text = compilation.StringType.Type;
 
         MethodSymbol Declare(string name, TypeSymbol returnType, IntrinsicKind kind, params (string Name, TypeSymbol Type)[] parameters)
         {
@@ -120,7 +97,6 @@ public static class BuiltInLibrary
                 Span = SourceSpan.None,
                 Intrinsic = kind,
             };
-            generated[name] = symbol;
             compilation.AddMethod(name, symbol);
             return symbol;
         }
@@ -129,25 +105,23 @@ public static class BuiltInLibrary
         compilation.PrintFloat = Declare("$print_float", TypeSymbol.Void, IntrinsicKind.PrintFloat, ("value", TypeSymbol.Float));
         compilation.PrintChar = Declare("$print_char", TypeSymbol.Void, IntrinsicKind.PrintChar, ("value", TypeSymbol.Char));
         compilation.PrintBool = Declare("$print_bool", TypeSymbol.Void, IntrinsicKind.PrintBool, ("value", TypeSymbol.Bool));
-        compilation.PrintString = Declare("$print_string", TypeSymbol.Void, IntrinsicKind.PrintString, ("value", TypeSymbol.String));
+        compilation.PrintString = Declare("$print_string", TypeSymbol.Void, IntrinsicKind.PrintString, ("value", text));
 
-        compilation.FormatInt = Declare("$format_int", TypeSymbol.String, IntrinsicKind.FormatInt, ("value", TypeSymbol.Int));
-        compilation.FormatFloat = Declare("$format_float", TypeSymbol.String, IntrinsicKind.FormatFloat, ("value", TypeSymbol.Float));
-        compilation.FormatChar = Declare("$format_char", TypeSymbol.String, IntrinsicKind.FormatChar, ("value", TypeSymbol.Char));
-        compilation.FormatBool = Declare("$format_bool", TypeSymbol.String, IntrinsicKind.FormatBool, ("value", TypeSymbol.Bool));
-        compilation.FormatReference = Declare("$format_ref", TypeSymbol.String, IntrinsicKind.FormatReference, ("value", TypeSymbol.Object));
+        compilation.FormatInt = Declare("$format_int", text, IntrinsicKind.FormatInt, ("value", TypeSymbol.Int));
+        compilation.FormatFloat = Declare("$format_float", text, IntrinsicKind.FormatFloat, ("value", TypeSymbol.Float));
+        compilation.FormatChar = Declare("$format_char", text, IntrinsicKind.FormatChar, ("value", TypeSymbol.Char));
+        compilation.FormatBool = Declare("$format_bool", text, IntrinsicKind.FormatBool, ("value", TypeSymbol.Bool));
+        compilation.FormatReference = Declare("$format_ref", text, IntrinsicKind.FormatReference, ("value", root.Type));
 
-        compilation.RuntimeStringFormat = Declare("$string_format", TypeSymbol.String, IntrinsicKind.StringFormat, ("args", TypeSymbol.MakeArray(TypeSymbol.String)));
-        compilation.RuntimeCharToString = Declare("$char_to_string", TypeSymbol.String, IntrinsicKind.CharToString, ("value", TypeSymbol.Char));
-        compilation.RuntimeArrayClear = Declare("$array_clear", TypeSymbol.Void, IntrinsicKind.ArrayClear, ("array", TypeSymbol.Object));
+        compilation.RuntimeStringFormat = Declare("$string_format", text, IntrinsicKind.StringFormat, ("args", TypeSymbol.MakeArray(text)));
+        compilation.RuntimeCharToString = Declare("$char_to_string", text, IntrinsicKind.CharToString, ("value", TypeSymbol.Char));
+        compilation.RuntimeArrayClear = Declare("$array_clear", TypeSymbol.Void, IntrinsicKind.ArrayClear, ("array", root.Type));
 
         compilation.RuntimeDivZero = Declare("$div_zero", TypeSymbol.Void, IntrinsicKind.DivZero);
         compilation.RuntimeStackOverflow = Declare("$stack_overflow", TypeSymbol.Void, IntrinsicKind.StackOverflow);
         compilation.RuntimeNullRef = Declare("$null_ref", TypeSymbol.Void, IntrinsicKind.NullReference);
         compilation.RuntimeIndexOutOfRange = Declare("$index_range", TypeSymbol.Void, IntrinsicKind.IndexOutOfRange);
         compilation.RuntimeAssert = Declare("$assert", TypeSymbol.Void, IntrinsicKind.Assert, ("condition", TypeSymbol.Bool));
-
-        _ = generated;
     }
 }
 

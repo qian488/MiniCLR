@@ -15,12 +15,6 @@ public static class ImageBuilder
     public static ExecutableImage Build(CompiledProgram program)
     {
         var compilation = program.Compilation;
-        var typeIndexOf = new Dictionary<ClassInfo, int>();
-        for (var i = 0; i < compilation.OrderedTypes.Count; i++)
-        {
-            typeIndexOf[compilation.OrderedTypes[i]] = i;
-        }
-
         // 1. 方法表（顺序与编译器一致，以 Image.Methods 为准——它可能比编译产物更长）。
         var methods = new List<ExecutableMethod>(program.Image.Methods.Count);
         for (var i = 0; i < program.Image.Methods.Count; i++)
@@ -37,11 +31,11 @@ public static class ImageBuilder
                 ParameterSlotCounts = symbol.Parameters.Select(p => p.Type.SlotCount).ToArray(),
                 ParameterNames = symbol.Parameters.Select(p => p.Name).ToArray(),
                 ParameterTypeNames = symbol.Parameters.Select(p => p.Type.Name).ToArray(),
-                OwnerTypeName = symbol.DeclaringType?.Name,
+                OwnerTypeName = symbol.DeclaringType.Name,
                 SlotNames = body?.SlotNames ?? new Dictionary<int, string>(),
                 LocalSlotCount = body?.LocalSlotCount ?? 0,
                 ExceptionClauses = body?.ExceptionClauses.ToArray() ?? Array.Empty<ExceptionClause>(),
-                OwnerTypeIndex = symbol.DeclaringType is { } owner ? program.Image.GetTypeInfoIndex(owner.Type) : -1,
+                OwnerTypeIndex = program.Image.GetTypeInfoIndex(symbol.DeclaringType.Type),
                 VirtualSlot = symbol.VirtualSlot,
                 Intrinsic = symbol.Intrinsic,
             });
@@ -56,14 +50,13 @@ public static class ImageBuilder
             staticCursor += type.StaticSlotCount;
         }
 
-        // 3. 类型信息（对象布局 / 虚方法表 / 继承关系 / 数组元素布局）。
-        // 索引必须与编译器产物 Image.TypeInfos 完全一致（字节码里的类型索引就是它），
-        // 因此先把所有类与内建类型登记进 TypeInfos，再补齐按需登记的数组类型。
+        // 类型索引沿用编译器映像中的登记顺序。
         foreach (var type in compilation.OrderedTypes)
         {
             program.Image.GetTypeInfoIndex(type.Type);
         }
 
+        var stringArrayIndex = program.Image.GetTypeInfoIndex(TypeSymbol.MakeArray(compilation.StringType.Type));
         var typeInfos = program.Image.TypeInfos;
         var types = new List<RuntimeType>(typeInfos.Count);
         for (var i = 0; i < typeInfos.Count; i++)
@@ -81,9 +74,10 @@ public static class ImageBuilder
                     InstanceSlotCount = 0,
                     ReferenceSlots = Array.Empty<int>(),
                     VirtualTable = Array.Empty<int>(),
-                    BaseTypeIndex = classInfo is null ? -1 : program.Image.GetTypeInfoIndex(classInfo.BaseType?.Type),
                     IsArray = symbol.IsArray,
+                    ElementTypeIndex = program.Image.GetTypeInfoIndex(symbol.ElementType),
                     ElementSlotCount = elementSlots,
+                    ElementsAreReferences = symbol.ElementType?.IsReferenceLike == true,
                     StaticBase = 0,
                     StaticSlotCount = 0,
                 });
@@ -98,7 +92,7 @@ public static class ImageBuilder
                 ReferenceSlots = classInfo.InstanceFields.Where(f => f.Type.IsReferenceLike).Select(f => f.Slot).ToArray(),
                 VirtualTable = new int[classInfo.HeaderSlotCount],
                 BaseTypeIndex = baseTypeInfoIndex,
-                InterfaceIndices = classInfo.Interfaces.Select(i => program.Image.GetTypeInfoIndex(i.Type)).Where(x => x >= 0).ToArray(),
+                InterfaceIndices = classInfo.AllInterfaces.Select(i => program.Image.GetTypeInfoIndex(i.Type)).ToArray(),
                 IsException = ReferenceEquals(classInfo, compilation.ExceptionType),
                 IsInterface = classInfo.IsInterface,
                 StaticBase = staticBase.TryGetValue(classInfo, out var sb) ? sb : 0,
@@ -106,73 +100,32 @@ public static class ImageBuilder
             });
         }
 
-        // 3b. 虚方法表：必须按「基类先于派生类」的顺序填充，
-        // 因为派生类要复制基类已绑定的槽（类型可能以任意顺序登记在 TypeInfos 中）。
-        var builtTypes = new HashSet<int>();
-        var pending = new List<int>();
-        for (var i = 0; i < types.Count; i++)
+        // 按继承顺序填表，虚方法表顺序与类型索引独立。
+        foreach (var classInfo in compilation.OrderedTypes)
         {
-            var classInfo = typeInfos[i].IsArray ? null : typeInfos[i].ClassInfo;
-            if (classInfo is not null)
+            var type = types[program.Image.GetTypeInfoIndex(classInfo.Type)];
+            var table = type.VirtualTable;
+            Array.Fill(table, -1);
+            if (type.BaseTypeIndex >= 0)
             {
-                pending.Add(i);
-            }
-        }
-
-        while (pending.Count > 0)
-        {
-            var progressed = false;
-            for (var k = pending.Count - 1; k >= 0; k--)
-            {
-                var index = pending[k];
-                var classInfo = typeInfos[index].ClassInfo!;
-                var baseIndex = types[index].BaseTypeIndex;
-                if (baseIndex >= 0 && !builtTypes.Contains(baseIndex) && pending.Contains(baseIndex))
-                {
-                    // 基类尚未构建，稍后再处理。
-                    continue;
-                }
-
-                var table = types[index].VirtualTable;
-                Array.Fill(table, -1);
-                if (baseIndex >= 0 && baseIndex < types.Count && builtTypes.Contains(baseIndex))
-                {
-                    var baseTable = types[baseIndex].VirtualTable;
-                    Array.Copy(baseTable, table, Math.Min(baseTable.Length, table.Length));
-                }
-
-                foreach (var method in classInfo.Methods.Values)
-                {
-                    if (method.VirtualSlot >= 0 && method.VirtualSlot < table.Length)
-                    {
-                        table[method.VirtualSlot] = program.Image.GetMethodIndex(method);
-                    }
-                }
-
-                builtTypes.Add(index);
-                pending.RemoveAt(k);
-                progressed = true;
+                var baseTable = types[type.BaseTypeIndex].VirtualTable;
+                Array.Copy(baseTable, table, baseTable.Length);
             }
 
-            if (!progressed)
+            foreach (var method in classInfo.Methods.Values)
             {
-                // 存在环（不应发生）：直接按剩余顺序填充，避免死循环。
-                foreach (var index in pending)
+                if (method.VirtualSlot >= 0)
                 {
-                    var table = types[index].VirtualTable;
-                    Array.Fill(table, -1);
-                    foreach (var method in typeInfos[index].ClassInfo!.Methods.Values)
-                    {
-                        if (method.VirtualSlot >= 0 && method.VirtualSlot < table.Length)
-                        {
-                            table[method.VirtualSlot] = program.Image.GetMethodIndex(method);
-                        }
-                    }
-
-                    builtTypes.Add(index);
+                    table[method.VirtualSlot] = program.Image.GetMethodIndex(method);
                 }
+            }
 
-                pending.Clear();
+            if (classInfo.InterfaceImplementations is { } implementations)
+            {
+                foreach (var (slot, method) in implementations)
+                {
+                    table[slot] = method.VirtualSlot >= 0 ? table[method.VirtualSlot] : program.Image.GetMethodIndex(method);
+                }
             }
         }
 
@@ -194,11 +147,12 @@ public static class ImageBuilder
             Doubles = program.Image.Doubles.ToArray(),
             EntryPointIndex = program.Image.GetMethodIndex(compilation.EntryPoint!),
             StaticSlotCount = staticCursor,
-            ObjectTypeIndex = typeIndexOf.TryGetValue(compilation.ObjectType, out var objectIndex) ? objectIndex : 0,
-            ExceptionTypeIndex = typeIndexOf.TryGetValue(compilation.ExceptionType, out var exceptionIndex) ? exceptionIndex : -1,
-            StringTypeIndex = typeIndexOf.TryGetValue(compilation.StringType, out var stringIndex) ? stringIndex : -1,
+            ObjectTypeIndex = program.Image.GetTypeInfoIndex(compilation.ObjectType.Type),
+            ExceptionTypeIndex = program.Image.GetTypeInfoIndex(compilation.ExceptionType.Type),
+            StringTypeIndex = program.Image.GetTypeInfoIndex(compilation.StringType.Type),
+            StringArrayTypeIndex = stringArrayIndex,
             StaticInitializers = staticInitializers,
-            StaticFieldNames = BuildStaticFieldNames(compilation, staticBase),
+            StaticFieldNames = BuildStaticFieldNames(compilation, staticBase, staticCursor),
             MethodIndexByName = methods
                 .Select((m, i) => (m.Name, i))
                 .GroupBy(pair => pair.Name, StringComparer.Ordinal)
@@ -207,9 +161,9 @@ public static class ImageBuilder
     }
 
     /// <summary>静态槽位 → "类名.字段名"。</summary>
-    private static string[] BuildStaticFieldNames(Compilation compilation, Dictionary<ClassInfo, int> staticBase)
+    private static string[] BuildStaticFieldNames(Compilation compilation, Dictionary<ClassInfo, int> staticBase, int slotCount)
     {
-        var names = new string[staticBase.Values.DefaultIfEmpty(0).Max() + compilation.OrderedTypes.Sum(t => t.StaticSlotCount)];
+        var names = new string[slotCount];
         foreach (var type in compilation.OrderedTypes)
         {
             foreach (var field in type.StaticFields)

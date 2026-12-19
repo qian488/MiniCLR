@@ -492,6 +492,12 @@ public sealed class BoundNewArrayExpression : BoundExpression
     public required TypeSymbol ElementType { get; init; }
 
     public required BoundExpression Length { get; init; }
+
+    /// <summary>
+    /// 可选的初始化元素列表（params 调用打包变长实参时使用）。
+    /// 为非 null 时，代码生成器在 NewArr 之后依次发射 StElem。
+    /// </summary>
+    public IReadOnlyList<BoundExpression>? Initializers { get; init; }
 }
 
 /// <summary>类型转换。</summary>

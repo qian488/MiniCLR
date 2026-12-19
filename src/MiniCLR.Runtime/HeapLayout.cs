@@ -1,6 +1,6 @@
 namespace MiniCLR.Runtime;
 
-/// <summary>引用：堆中的对象句柄。0 表示 null。</summary>
+/// <summary>引用：对象存活期间保持不变的逻辑句柄。0 表示 null。</summary>
 public readonly record struct ObjectRef(int Index)
 {
     /// <summary>空引用。</summary>
@@ -13,7 +13,7 @@ public readonly record struct ObjectRef(int Index)
 /// <summary>对象头布局常量。</summary>
 public static class HeapLayout
 {
-    /// <summary>类型索引槽（普通对象为类型表索引；数组为元素类型索引；字符串为 -1）。</summary>
+    /// <summary>类型索引槽（普通对象和数组为各自的类型表索引；字符串为 -1）。</summary>
     public const int TypeSlot = 0;
 
     /// <summary>同步块槽（GC 标记位与种类标记）。</summary>
@@ -38,8 +38,7 @@ public static class HeapLayout
     public const int FlagException = 1 << 3;
 
     /// <summary>
-    /// 已死对象的类型槽标记：清除阶段写入类型槽，用于区分「已被回收」与
-    /// 「合法的类型索引 0（object）」，避免把存活的 object 实例误判为空洞。
+    /// 显式清除对象时使用的类型槽标记，用于区分待移除对象和类型索引为 0 的对象。
     /// </summary>
     public const int DeadTypeMarker = int.MinValue;
 }

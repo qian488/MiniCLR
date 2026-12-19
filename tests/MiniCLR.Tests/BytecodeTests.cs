@@ -16,6 +16,30 @@ public class BytecodeTests
     }
 
     [Test]
+    public void ImageInterningPreservesFirstRegistrationAndExistingEquality()
+    {
+        var image = new ImageData();
+        var ints = TypeSymbol.MakeArray(TypeSymbol.Int);
+
+        Assert.That(image.GetTypeInfoIndex(null), Is.EqualTo(-1));
+        Assert.That(image.GetTypeInfoIndex(ints), Is.EqualTo(0));
+        Assert.That(image.GetTypeInfoIndex(TypeSymbol.Int), Is.EqualTo(1));
+        Assert.That(image.GetTypeInfoIndex(TypeSymbol.MakeArray(TypeSymbol.Int)), Is.EqualTo(0));
+        Assert.That(image.TypeInfos, Is.EqualTo(new[] { ints, TypeSymbol.Int }));
+
+        Assert.That(image.GetStringIndex("value"), Is.EqualTo(0));
+        Assert.That(image.GetStringIndex("Value"), Is.EqualTo(1));
+        Assert.That(image.GetStringIndex(new string("value".ToCharArray())), Is.EqualTo(0));
+        Assert.That(image.Strings, Is.EqualTo(new[] { "value", "Value" }));
+
+        Assert.That(image.GetDoubleIndex(-0.0), Is.EqualTo(0));
+        Assert.That(image.GetDoubleIndex(double.NaN), Is.EqualTo(1));
+        Assert.That(image.GetDoubleIndex(0.0), Is.EqualTo(0));
+        Assert.That(image.GetDoubleIndex(double.NaN), Is.EqualTo(1));
+        Assert.That(BitConverter.DoubleToInt64Bits(image.Doubles[0]), Is.EqualTo(long.MinValue));
+    }
+
+    [Test]
     public void EveryMethodEndsWithTerminator()
     {
         var program = TestHost.Compile("""
@@ -38,20 +62,64 @@ public class BytecodeTests
     [Test]
     public void BranchesStayInsideMethod()
     {
-        var program = TestHost.Compile("int i = 0; while (i < 3) { i++; } print(i);");
+        var program = TestHost.Compile("""
+            class C {
+                void F(bool stop) {
+                    int i = 0;
+                    while (i < 3) { i++; }
+                    if (stop) return;
+                }
+            }
+            """);
 
         foreach (var method in program.Methods)
         {
             for (var pc = 0; pc < method.Instructions.Count; pc++)
             {
                 var instruction = method.Instructions[pc];
-                if (instruction.OpCode is OpCode.Br or OpCode.BrTrue or OpCode.BrFalse)
+                if (instruction.OpCode is OpCode.Br or OpCode.BrTrue or OpCode.BrFalse or OpCode.Leave)
                 {
                     var target = pc + 1 + instruction.Operand;
-                    Assert.That(target, Is.InRange(0, method.Instructions.Count),
+                    Assert.That(target, Is.InRange(0, method.Instructions.Count - 1),
                         method.Name + " pc=" + pc + " target=" + target);
                 }
             }
+        }
+    }
+
+    [Test]
+    public void FinallyHasSingleHandlerAndLeaveRoutesReturnsOutsideProtectedRange()
+    {
+        var program = TestHost.Compile("""
+            class C {
+                static float F() {
+                    try { return 1.5; }
+                    catch (exception ex) { return 2.5; }
+                    finally { print("cleanup"); }
+                }
+            }
+            print(C.F());
+            """);
+        var method = program.Methods.Single(m => m.Name == "C.F");
+        var catchClause = method.ExceptionClauses.Single(c => c.Kind == ExceptionClauseKind.Catch);
+        var finallyClause = method.ExceptionClauses.Single(c => c.Kind == ExceptionClauseKind.Finally);
+        Assert.That(catchClause.Start, Is.EqualTo(finallyClause.Start));
+        Assert.That(catchClause.End, Is.EqualTo(catchClause.HandlerOffset));
+        Assert.That(catchClause.HandlerEnd, Is.EqualTo(finallyClause.End));
+        Assert.That(finallyClause.End, Is.EqualTo(finallyClause.HandlerOffset));
+        Assert.That(method.Instructions[finallyClause.HandlerEnd - 1].OpCode, Is.EqualTo(OpCode.EndFinally));
+        Assert.That(method.Instructions.Count(i => i.OpCode == OpCode.EndFinally), Is.EqualTo(1));
+        Assert.That(method.Instructions.Count(i => i.OpCode == OpCode.Print), Is.EqualTo(1));
+        Assert.That(method.Instructions.Take(finallyClause.End).Any(i => i.OpCode == OpCode.RetVal), Is.False);
+        Assert.That(method.Instructions[^1].OpCode, Is.EqualTo(OpCode.RetVal));
+
+        var leaves = Enumerable.Range(finallyClause.Start, finallyClause.End - finallyClause.Start)
+            .Where(pc => method.Instructions[pc].OpCode == OpCode.Leave).ToArray();
+        Assert.That(leaves, Has.Length.EqualTo(4));
+        foreach (var pc in leaves)
+        {
+            var target = pc + 1 + method.Instructions[pc].Operand;
+            Assert.That(target, Is.InRange(finallyClause.HandlerEnd, method.Instructions.Count - 1));
         }
     }
 

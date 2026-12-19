@@ -26,9 +26,11 @@ public sealed class ManagedMemory
 
     /// <summary>
     /// 分配数组：数据槽 = 长度 × 元素槽数，Aux 槽保存长度。
+    /// <paramref name="arrayTypeIndex"/> 为数组类型在类型表中的索引（未知时传 -1，
+    /// GC 会保守扫描其数据槽）。
     /// </summary>
-    public ObjectRef NewArray(int elementTypeIndex, int length, int elementSlots) =>
-        Heap.Allocate(elementTypeIndex, HeapLayout.FlagArray, checked(length * elementSlots), aux: length);
+    public ObjectRef NewArray(int arrayTypeIndex, int length, int elementSlots) =>
+        Heap.Allocate(arrayTypeIndex, HeapLayout.FlagArray, checked(length * elementSlots), aux: length);
 
     /// <summary>
     /// 分配异常对象。异常对象数据槽布局：[0] = 消息字符串引用。

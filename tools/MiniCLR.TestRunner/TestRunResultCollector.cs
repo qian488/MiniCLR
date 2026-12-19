@@ -9,6 +9,8 @@ internal sealed class CollectedTestResult
 
     /// <summary>Passed / Failed / Skipped / Inconclusive / Warning / ...</summary>
     public required string Status { get; init; }
+    public required bool IsSuite { get; init; }
+    public required bool FailedInParent { get; init; }
 
     public string? Message { get; init; }
     public string? StackTrace { get; init; }
@@ -17,27 +19,20 @@ internal sealed class CollectedTestResult
 
     public bool IsPassed => Status == "Passed";
     public bool IsSkipped => Status == "Skipped";
-    public bool IsFailed => !IsPassed && !IsSkipped;
 }
 
 /// <summary>收集并整理 NUnit 测试结果。</summary>
-internal sealed class TestRunResultCollector(string? filter, TextWriter liveOut)
+internal sealed class TestRunResultCollector(TextWriter liveOut)
 {
-    private readonly string? _filter = string.IsNullOrWhiteSpace(filter) ? null : filter.Trim();
     private readonly object _gate = new();
     private readonly List<CollectedTestResult> _results = new();
-
-    public bool MatchesFilter(string name)
-        => _filter is null || name.Contains(_filter, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>记录一条 NUnit 测试结果（由 <see cref="CollectingListener"/> 调用）。</summary>
     public void Record(ITestResult result)
     {
-        var test = result.Test;
-        var name = string.IsNullOrWhiteSpace(test?.FullName) ? test?.Name ?? "<unknown test>" : test.FullName;
-        if (!MatchesFilter(name)) return;
-
+        var name = result.FullName;
         var status = CollectingListener.StatusOf(result.ResultState);
+        var failedInParent = result.ResultState.Site == FailureSite.Parent;
 
         lock (_gate)
         {
@@ -45,6 +40,8 @@ internal sealed class TestRunResultCollector(string? filter, TextWriter liveOut)
             {
                 Name = name,
                 Status = status,
+                IsSuite = result.Test.IsSuite,
+                FailedInParent = failedInParent,
                 Message = string.IsNullOrWhiteSpace(result.Message) ? null : result.Message,
                 StackTrace = string.IsNullOrWhiteSpace(result.StackTrace) ? null : result.StackTrace,
                 Duration = TimeSpan.FromSeconds(result.Duration),
@@ -52,11 +49,11 @@ internal sealed class TestRunResultCollector(string? filter, TextWriter liveOut)
             });
         }
 
-        if (status == "Passed") return;
+        if (status == "Passed" || failedInParent) return;
 
         try
         {
-            liveOut.WriteLine($"  {status,-12} {name}");
+            liveOut.WriteLine($"  {status,-12} {name}{(result.Test.IsSuite ? "（套件）" : "")}");
         }
         catch (Exception)
         {
@@ -64,20 +61,14 @@ internal sealed class TestRunResultCollector(string? filter, TextWriter liveOut)
         }
     }
 
-    /// <summary>去重后的结果（同名用例只保留第一次出现），按名称排序。</summary>
+    /// <summary>按名称排序的结果。</summary>
     public IReadOnlyList<CollectedTestResult> Results()
     {
         lock (_gate)
         {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            var list = new List<CollectedTestResult>(_results.Count);
-            foreach (var result in _results)
-            {
-                if (seen.Add(result.Name)) list.Add(result);
-            }
-
-            list.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
-            return list;
+            var results = _results.ToArray();
+            Array.Sort(results, (a, b) => string.CompareOrdinal(a.Name, b.Name));
+            return results;
         }
     }
 

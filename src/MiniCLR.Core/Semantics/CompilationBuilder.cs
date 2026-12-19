@@ -34,6 +34,13 @@ internal sealed class CompilationBuilder
         CreateBuiltInTypes();
         CreateUserTypeShells(declarations);
         ResolveBaseTypes();
+        _compilation.SetTypes(_userTypes);
+        _compilation.AttachBuiltInMethods();
+        if (!OrderClassesByInheritance() || !ResolveInterfaceInheritance())
+        {
+            return _compilation;
+        }
+
         DeclareMembers();
 
         foreach (var info in _ordered)
@@ -47,36 +54,138 @@ internal sealed class CompilationBuilder
         AllocateLayout();
         ValidateContracts();
         RegisterMethods();
-        FinalizeTypeOrder();
 
-        _compilation.SetTypes(_userTypes);
-        _compilation.AttachBuiltInMethods();
         return _compilation;
     }
 
-    private void FinalizeTypeOrder()
+    private bool OrderClassesByInheritance()
     {
-        // 基类在前：按继承深度排序（稳定排序）。
-        var sorted = _ordered
-            .Select((type, index) => (Type: type, Index: index, Depth: Depth(type)))
-            .OrderBy(t => t.Depth)
-            .ThenBy(t => t.Index)
-            .Select(t => t.Type)
-            .ToList();
+        var depths = new Dictionary<ClassInfo, int>(_ordered.Count);
+        var active = new HashSet<ClassInfo>();
+        var path = new List<ClassInfo>();
+        foreach (var type in _ordered)
+        {
+            ClassInfo? current = type;
+            var depth = -1;
+            while (current is not null)
+            {
+                if (depths.TryGetValue(current, out var baseDepth))
+                {
+                    depth = baseDepth;
+                    break;
+                }
+
+                if (!active.Add(current))
+                {
+                    var cycle = path.Skip(path.IndexOf(current)).Append(current).Select(t => t.Name);
+                    Error(DiagnosticCodes.DuplicateDeclaration, "检测到循环继承：" + string.Join(" -> ", cycle) + "。", current.Span);
+                    return false;
+                }
+
+                path.Add(current);
+                current = current.BaseType;
+            }
+
+            for (var i = path.Count - 1; i >= 0; i--)
+            {
+                depths.Add(path[i], ++depth);
+                active.Remove(path[i]);
+            }
+
+            path.Clear();
+        }
+
+        // 保留同一继承深度下的声明顺序。
+        var sorted = _ordered.OrderBy(type => depths[type]).ToArray();
 
         _ordered.Clear();
         _ordered.AddRange(sorted);
+        return true;
     }
 
-    private static int Depth(ClassInfo type)
+    private bool ResolveInterfaceInheritance()
     {
-        var depth = 0;
-        for (var t = type.BaseType; t != null; t = t.BaseType)
+        var completed = new HashSet<ClassInfo>();
+        var active = new HashSet<ClassInfo>();
+        var pending = new Stack<(ClassInfo Interface, int ParentIndex)>();
+        foreach (var type in _ordered)
         {
-            depth++;
+            if (!type.IsInterface || completed.Contains(type))
+            {
+                continue;
+            }
+
+            active.Add(type);
+            pending.Push((type, 0));
+            while (pending.TryPop(out var entry))
+            {
+                var (iface, parentIndex) = entry;
+                if (parentIndex == iface.Interfaces.Count)
+                {
+                    iface.AllInterfaces = CollectInterfaces(iface.Interfaces);
+                    active.Remove(iface);
+                    completed.Add(iface);
+                    continue;
+                }
+
+                var parent = iface.Interfaces[parentIndex];
+                pending.Push((iface, parentIndex + 1));
+                if (completed.Contains(parent))
+                {
+                    continue;
+                }
+
+                if (!active.Add(parent))
+                {
+                    var cycle = pending.Reverse().Select(frame => frame.Interface)
+                        .SkipWhile(current => !ReferenceEquals(current, parent)).Append(parent).Select(current => current.Name);
+                    Error(DiagnosticCodes.DuplicateDeclaration, "检测到循环接口继承：" + string.Join(" -> ", cycle) + "。", iface.Span);
+                    return false;
+                }
+
+                pending.Push((parent, 0));
+            }
         }
 
-        return depth;
+        return true;
+    }
+
+    private static IReadOnlyList<ClassInfo> CollectInterfaces(
+        IReadOnlyList<ClassInfo> direct, IReadOnlyList<ClassInfo>? inherited = null)
+    {
+        if (direct.Count == 0)
+        {
+            return inherited ?? Array.Empty<ClassInfo>();
+        }
+
+        var seen = new HashSet<ClassInfo>();
+        var result = new List<ClassInfo>();
+        void Add(ClassInfo iface)
+        {
+            if (seen.Add(iface))
+            {
+                result.Add(iface);
+            }
+        }
+
+        foreach (var iface in direct)
+        {
+            Add(iface);
+            foreach (var parent in iface.AllInterfaces)
+            {
+                Add(parent);
+            }
+        }
+
+        if (inherited is not null)
+        {
+            foreach (var iface in inherited)
+            {
+                Add(iface);
+            }
+        }
+
+        return result;
     }
 
     // ---------------------------------------------------------------- 内建类型 ----------------------------------------------------------------
@@ -92,15 +201,13 @@ internal sealed class CompilationBuilder
         exceptionType.BaseType = objectType;
 
         _compilation.SetBuiltInRoots(objectType, stringType, exceptionType);
-        BuiltInLibrary.DeclareMethods(_compilation, objectType, stringType, exceptionType);
+        BuiltInLibrary.DeclareMethods(_compilation, stringType, exceptionType);
         BuiltInLibrary.DeclareGeneratedMethods(_compilation);
     }
 
     private ClassInfo NewType(string name, ClassKind kind, bool isBuiltIn)
     {
-        var symbol = TypeSymbol.ReferenceType(name);
-        var info = new ClassInfo(name, kind, symbol);
-        symbol.SetClassInfo(info);
+        var info = new ClassInfo(name, kind);
         _userTypes[name] = info;
 
         if (isBuiltIn)
@@ -133,15 +240,11 @@ internal sealed class CompilationBuilder
                 continue;
             }
 
-            var info = new ClassInfo(
-                declaration.Name,
-                declaration.IsInterface ? ClassKind.Interface : ClassKind.Class,
-                TypeSymbol.ReferenceType(declaration.Name))
+            var info = new ClassInfo(declaration.Name, declaration.IsInterface ? ClassKind.Interface : ClassKind.Class)
             {
                 Span = declaration.Span,
                 Declaration = declaration,
             };
-            TypeSymbol.ReferenceType(declaration.Name).SetClassInfo(info);
             _userTypes[declaration.Name] = info;
             _ordered.Add(info);
         }
@@ -209,50 +312,6 @@ internal sealed class CompilationBuilder
             info.Interfaces = resolvedInterfaces;
         }
 
-        // 循环继承检测。
-        foreach (var info in _ordered.Where(t => t.IsUserDefined))
-        {
-            var chain = new List<string>();
-            for (var t = info; t is { IsUserDefined: true }; t = t.BaseType)
-            {
-                if (chain.Contains(t.Name))
-                {
-                    Error(
-                        DiagnosticCodes.DuplicateDeclaration,
-                        "检测到循环继承：" + string.Join(" -> ", chain) + " -> " + t.Name + "。",
-                        info.Span);
-                    info.BaseType = _compilation.ObjectType;
-                    break;
-                }
-
-                chain.Add(t.Name);
-            }
-        }
-
-        // 接口继承关系（可达接口集合）。
-        var computing = new HashSet<ClassInfo>();
-        void ComputeInterfaces(ClassInfo type)
-        {
-            var all = new List<ClassInfo>();
-            foreach (var iface in type.Interfaces)
-            {
-                ComputeInterfaces(iface);
-                all.Add(iface);
-                all.AddRange(iface.AllInterfaces);
-            }
-
-            type.AllInterfaces = all.Distinct().ToList();
-        }
-
-        foreach (var info in _ordered.Where(t => t.IsInterface))
-        {
-            if (!computing.Add(info))
-            {
-                continue;
-            }
-
-            ComputeInterfaces(info);
-        }
     }
 
     private ClassInfo? ResolveReferenceType(TypeReference reference, string context)
@@ -296,24 +355,7 @@ internal sealed class CompilationBuilder
             var inheritedFields = info.BaseType?.InstanceFields ?? Array.Empty<FieldSymbol>();
             info.InstanceFields = inheritedFields.Concat(info.DeclaredInstanceFields).ToList();
 
-            if (info.IsBuiltIn)
-            {
-                info.AllInterfaces = Array.Empty<ClassInfo>();
-                continue;
-            }
-
-            var all = new List<ClassInfo>(info.Interfaces);
-            for (var baseType = info.BaseType; baseType != null; baseType = baseType.BaseType)
-            {
-                all.AddRange(baseType.AllInterfaces);
-            }
-
-            foreach (var iface in info.Interfaces)
-            {
-                all.AddRange(iface.AllInterfaces);
-            }
-
-            info.AllInterfaces = all.Distinct().ToList();
+            info.AllInterfaces = CollectInterfaces(info.Interfaces, info.BaseType?.AllInterfaces);
         }
     }
 
@@ -540,8 +582,9 @@ internal sealed class CompilationBuilder
     {
         var parameters = new List<ParameterSymbol>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var parameter in declaration.Parameters)
+        for (var index = 0; index < declaration.Parameters.Count; index++)
         {
+            var parameter = declaration.Parameters[index];
             var type = ResolveType(parameter.Type);
             if (type is null)
             {
@@ -560,7 +603,22 @@ internal sealed class CompilationBuilder
                 continue;
             }
 
-            parameters.Add(new ParameterSymbol(parameter.Name, type, parameter.Span));
+            var isParams = parameter.IsParams;
+            if (isParams)
+            {
+                if (!type.IsArray)
+                {
+                    Error(DiagnosticCodes.TypeMismatch, "params 参数 '" + parameter.Name + "' 必须是数组类型。", parameter.Span);
+                    isParams = false;
+                }
+                else if (index != declaration.Parameters.Count - 1)
+                {
+                    Error(DiagnosticCodes.TypeMismatch, "params 参数 '" + parameter.Name + "' 必须是最后一个参数。", parameter.Span);
+                    isParams = false;
+                }
+            }
+
+            parameters.Add(new ParameterSymbol(parameter.Name, type, parameter.Span) { IsParams = isParams });
         }
 
         return parameters;
@@ -586,7 +644,7 @@ internal sealed class CompilationBuilder
                 BuiltInType.Int => TypeSymbol.Int,
                 BuiltInType.Float => TypeSymbol.Float,
                 BuiltInType.Bool => TypeSymbol.Bool,
-                BuiltInType.String => TypeSymbol.String,
+                BuiltInType.String => _compilation.StringType.Type,
                 BuiltInType.Char => TypeSymbol.Char,
                 BuiltInType.Void => TypeSymbol.Void,
                 _ => null,
@@ -715,6 +773,12 @@ internal sealed class CompilationBuilder
                     continue;
                 }
 
+                if (method.IsStatic || !MatchesSignature(method, baseMethod.ReturnType, baseMethod.Parameters))
+                {
+                    Error(DiagnosticCodes.TypeMismatch, "重写方法 '" + method.Name + "' 的签名必须与基类方法一致。", method.Span);
+                    continue;
+                }
+
                 method.VirtualSlot = baseMethod.VirtualSlot;
                 method.IsVirtual = true;
             }
@@ -723,27 +787,7 @@ internal sealed class CompilationBuilder
                 Math.Max(baseSlots, interfacePrefix),
                 info.Methods.Values.Where(m => m.VirtualSlot >= 0).Select(m => m.VirtualSlot + 1).DefaultIfEmpty(0).Max());
 
-            // 一、接口实现：使用接口全局槽位（所有实现类编号一致，调用点可直接 CallSlot）。
-            foreach (var iface in info.Interfaces)
-            {
-                foreach (var contract in iface.InterfaceMethods)
-                {
-                    var implementation = info.FindMethodInHierarchy(contract.Name, contract.Parameters.Count);
-                    if (implementation is null || implementation.IsStatic)
-                    {
-                        continue;
-                    }
-
-                    if (!implementation.IsVirtual && implementation.VirtualSlot < 0)
-                    {
-                        implementation.VirtualSlot = iface.InterfaceSlotOffset + contract.VirtualSlot;
-                        implementation.IsVirtual = true;
-                    }
-                }
-            }
-
-            // 二、普通 virtual 方法：排在接口槽位与基类槽位之后，保证互不重叠。
-            var normalSlotStart = nextSlot;
+            // 类的虚方法排在接口槽位与基类槽位之后。
             foreach (var method in info.Methods.Values)
             {
                 if (!method.IsVirtual || method.VirtualSlot >= 0 || method.IsOverride)
@@ -751,10 +795,8 @@ internal sealed class CompilationBuilder
                     continue;
                 }
 
-                method.VirtualSlot = normalSlotStart++;
+                method.VirtualSlot = nextSlot++;
             }
-
-            nextSlot = normalSlotStart;
 
             info.HeaderSlotCount = nextSlot;
 
@@ -773,10 +815,19 @@ internal sealed class CompilationBuilder
 
     private void ValidateContracts()
     {
-        // 1. 接口实现检查：类（非抽象）必须实现所声明的接口方法。
         foreach (var info in _ordered.Where(t => !t.IsInterface && t.IsUserDefined))
         {
-            foreach (var iface in info.Interfaces)
+            var inherited = info.BaseType?.InterfaceImplementations;
+            if (info.Interfaces.Count == 0)
+            {
+                info.InterfaceImplementations = inherited;
+                continue;
+            }
+
+            var implementations = inherited is null
+                ? new Dictionary<int, MethodSymbol>()
+                : new Dictionary<int, MethodSymbol>(inherited);
+            foreach (var iface in inherited is null ? info.AllInterfaces : CollectInterfaces(info.Interfaces))
             {
                 foreach (var contract in iface.InterfaceMethods)
                 {
@@ -796,20 +847,42 @@ internal sealed class CompilationBuilder
                             DiagnosticCodes.MissingInterfaceImplementation,
                             "类 '" + info.Name + "' 以静态方法实现接口方法 '" + contract.Name + "'，但接口方法必须是实例方法。",
                             implementation.Span);
+                        continue;
                     }
 
-                    if (implementation.Parameters.Count != contract.Parameters.Count)
+                    if (!MatchesSignature(implementation, contract.ReturnType, contract.Parameters))
                     {
                         Error(
                             DiagnosticCodes.MissingInterfaceImplementation,
-                            "接口方法 '" + contract.Name + "' 的参数个数不匹配。",
+                            "接口方法 '" + contract.Name + "' 的参数或返回类型不匹配。",
                             implementation.Span);
+                        continue;
                     }
+
+                    implementations[iface.InterfaceSlotOffset + contract.VirtualSlot] = implementation;
                 }
+            }
+
+            info.InterfaceImplementations = implementations;
+        }
+    }
+
+    private static bool MatchesSignature(MethodSymbol method, TypeSymbol returnType, IReadOnlyList<ParameterSymbol> parameters)
+    {
+        if (!ReferenceEquals(method.ReturnType, returnType) || method.Parameters.Count != parameters.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            if (!ReferenceEquals(method.Parameters[i].Type, parameters[i].Type))
+            {
+                return false;
             }
         }
 
-        // 2. 构造函数检查在语义分析阶段进行（需要查看方法体）。
+        return true;
     }
 
     private void RegisterMethods()

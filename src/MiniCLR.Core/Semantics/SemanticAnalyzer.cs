@@ -130,6 +130,9 @@ internal sealed class SemanticAnalyzer
         BoundReturnStatement or BoundThrowStatement => true,
         BoundBlockStatement block => block.Statements.Count > 0 && EndsWithReturn(block.Statements[^1]),
         BoundIfStatement { Else: { } otherwise } branch => EndsWithReturn(branch.Then) && EndsWithReturn(otherwise),
+        BoundTryStatement attempt =>
+            (attempt.FinallyBlock is { } cleanup && EndsWithReturn(cleanup)) ||
+            (EndsWithReturn(attempt.TryBlock) && (attempt.CatchBlock is null || EndsWithReturn(attempt.CatchBlock))),
         _ => false,
     };
 
@@ -154,7 +157,7 @@ internal sealed class SemanticAnalyzer
         private readonly List<Scope> _scopes = new();
         private readonly Dictionary<int, string> _slotNames = new();
         private int _nextSlot;
-        private int _loopDepth;
+        private readonly Stack<int> _loopFinallyDepths = new();
         private int _finallyDepth;
 
         public MethodBinder(SemanticAnalyzer analyzer, MethodSymbol method)
@@ -262,12 +265,15 @@ internal sealed class SemanticAnalyzer
                         return new BoundIfStatement { Condition = condition, Then = then, Else = otherwise, Span = ifStatement.Span };
                     }
 
+                case SwitchStatement switchStatement:
+                    return BindSwitch(switchStatement);
+
                 case WhileStatement whileStatement:
                     {
                         var condition = BindCondition(whileStatement.Condition, "while");
-                        _loopDepth++;
+                        _loopFinallyDepths.Push(_finallyDepth);
                         var body = BindStatement(whileStatement.Body) ?? new BoundBlockStatement { Statements = Array.Empty<BoundStatement>(), Span = whileStatement.Body.Span };
-                        _loopDepth--;
+                        _loopFinallyDepths.Pop();
                         return new BoundWhileStatement { Condition = condition, Body = body, Span = whileStatement.Span };
                     }
 
@@ -277,9 +283,9 @@ internal sealed class SemanticAnalyzer
                         var initializer = forStatement.Initializer != null ? BindStatement(forStatement.Initializer) : null;
                         var condition = forStatement.Condition != null ? BindCondition(forStatement.Condition, "for") : null;
                         var increment = forStatement.Increment != null ? BindExpression(forStatement.Increment) : null;
-                        _loopDepth++;
+                        _loopFinallyDepths.Push(_finallyDepth);
                         var body = BindStatement(forStatement.Body) ?? new BoundBlockStatement { Statements = Array.Empty<BoundStatement>(), Span = forStatement.Body.Span };
-                        _loopDepth--;
+                        _loopFinallyDepths.Pop();
                         PopScope();
                         return new BoundForStatement
                         {
@@ -325,19 +331,11 @@ internal sealed class SemanticAnalyzer
                     }
 
                 case BreakStatement breakStatement:
-                    if (_loopDepth == 0)
-                    {
-                        Error(DiagnosticCodes.ControlFlowViolation, "break 只能出现在循环中。", breakStatement.Span);
-                    }
-
+                    CheckLoopTransfer("break", breakStatement.Span);
                     return new BoundBreakStatement { Span = breakStatement.Span };
 
                 case ContinueStatement continueStatement:
-                    if (_loopDepth == 0)
-                    {
-                        Error(DiagnosticCodes.ControlFlowViolation, "continue 只能出现在循环中。", continueStatement.Span);
-                    }
-
+                    CheckLoopTransfer("continue", continueStatement.Span);
                     return new BoundContinueStatement { Span = continueStatement.Span };
 
                 case ThrowStatement throwStatement:
@@ -375,7 +373,145 @@ internal sealed class SemanticAnalyzer
             }
         }
 
-        private BoundVariableDeclaration BindVariableDeclaration(VariableDeclarationStatement declaration)
+        private void CheckLoopTransfer(string keyword, SourceSpan span)
+        {
+            if (!_loopFinallyDepths.TryPeek(out var targetFinallyDepth))
+            {
+                Error(DiagnosticCodes.ControlFlowViolation, keyword + " 只能出现在循环中。", span);
+            }
+            else if (targetFinallyDepth < _finallyDepth)
+            {
+                Error(DiagnosticCodes.ControlFlowViolation, "不能使用 " + keyword + " 跳出 finally 块。", span);
+            }
+        }
+
+        /// <summary>
+        /// 绑定 switch 语句。降级为「判别式存临时槽 + if/else 链」，
+        /// 这样无需新增字节码指令，且判别式只求值一次。
+        /// </summary>
+        private BoundStatement BindSwitch(SwitchStatement statement)
+        {
+            var statements = new List<BoundStatement>();
+            PushScope();
+
+            var value = BindExpression(statement.Value);
+            if (value is null || value.Type.IsErrorType() || value.Type.IsVoid)
+            {
+                PopScope();
+                return new BoundBlockStatement { Statements = statements, Span = statement.Span };
+            }
+
+            // 判别式存入临时局部变量，保证只求值一次；用不太可能冲突的内部名。
+            var temp = AllocateLocal("$switch$" + _nextSlot, value.Type, isReadOnly: true, statement.Value.Span);
+            statements.Add(new BoundVariableDeclaration { Variable = temp, Initializer = value, Span = statement.Value.Span });
+
+            var tempRead = new BoundLocalReadExpression { Variable = temp, Type = value.Type, Span = statement.Value.Span };
+
+            BoundStatement? fallback = null;
+            var defaultBody = statement.Cases.FirstOrDefault(c => c.IsDefault);
+            if (defaultBody is not null)
+            {
+                fallback = BindCaseBody(defaultBody);
+            }
+
+            // 从后往前构造 if/else 链：每个非 default case 变成一次相等比较。
+            for (var i = statement.Cases.Count - 1; i >= 0; i--)
+            {
+                var switchCase = statement.Cases[i];
+                if (switchCase.IsDefault || switchCase.Label is null)
+                {
+                    continue;
+                }
+
+                var label = BindExpression(switchCase.Label);
+                if (label is null || label.Type.IsErrorType())
+                {
+                    continue;
+                }
+
+                var equality = MakeSwitchEquality(tempRead, label, switchCase.Label.Span);
+                if (equality is null)
+                {
+                    continue;
+                }
+
+                var body = BindCaseBody(switchCase);
+                fallback = new BoundIfStatement
+                {
+                    Condition = equality,
+                    Then = body,
+                    Else = fallback,
+                    Span = switchCase.Label.Span,
+                };
+            }
+
+            if (fallback is not null)
+            {
+                statements.Add(fallback);
+            }
+
+            PopScope();
+            return new BoundBlockStatement { Statements = statements, Span = statement.Span };
+        }
+
+        private BoundStatement BindCaseBody(SwitchCase switchCase)
+        {
+            var bound = new List<BoundStatement>();
+            foreach (var item in switchCase.Statements)
+            {
+                var statement = BindStatement(item);
+                if (statement is not null)
+                {
+                    bound.Add(statement);
+                }
+            }
+
+            return new BoundBlockStatement { Statements = bound, Span = SourceSpan.None };
+        }
+
+        /// <summary>为 switch 构造判别式与标签常量的相等比较；类型不兼容时给出诊断并返回 null。</summary>
+        private BoundExpression? MakeSwitchEquality(BoundExpression left, BoundExpression right, SourceSpan span)
+        {
+            var target = left.Type;
+            var converted = BindImplicitConversion(right, target, span, "switch case 标签");
+            if (converted is null)
+            {
+                Error(DiagnosticCodes.TypeMismatch, "case 标签类型 " + right.Type + " 与 switch 判别式类型 " + target + " 不兼容。", span);
+                return null;
+            }
+
+            if (target.IsBool)
+            {
+                return Make(BinaryKind.EqualBool, left, converted, TypeSymbol.Bool, span);
+            }
+
+            if (target.IsFloat)
+            {
+                return Make(BinaryKind.EqualFloat, left, converted, TypeSymbol.Bool, span);
+            }
+
+            if (target.IsInt || target.IsChar)
+            {
+                return Make(BinaryKind.EqualInt, left, converted, TypeSymbol.Bool, span);
+            }
+
+            if (target.IsReferenceLike)
+            {
+                return new BoundBinaryExpression
+                {
+                    Operator = BoundBinaryOperator.Create(BinaryKind.EqualReference, _compilation.ObjectType.Type, _compilation.ObjectType.Type, TypeSymbol.Bool, _compilation.ObjectType.Type),
+                    Left = left,
+                    Right = converted,
+                    Type = TypeSymbol.Bool,
+                    Span = span,
+                };
+            }
+
+            Error(DiagnosticCodes.InvalidOperandTypes, "switch 判别式类型 " + target + " 不支持相等比较。", span);
+            return null;
+        }
+
+        private BoundVariableDeclaration? BindVariableDeclaration(VariableDeclarationStatement declaration)
         {
             var type = ResolveType(declaration.Type);
             if (type is null)
@@ -474,9 +610,9 @@ internal sealed class SemanticAnalyzer
             PushScope();
             var indexVariable = AllocateLocal("$i", TypeSymbol.Int, isReadOnly: false, statement.Span);
             var variable = AllocateLocal(statement.Variable, elementType, isReadOnly: false, statement.Span);
-            _loopDepth++;
+            _loopFinallyDepths.Push(_finallyDepth);
             var body = BindStatement(statement.Body) ?? new BoundBlockStatement { Statements = Array.Empty<BoundStatement>(), Span = statement.Body.Span };
-            _loopDepth--;
+            _loopFinallyDepths.Pop();
             PopScope();
 
             return new BoundForeachStatement
@@ -574,7 +710,7 @@ internal sealed class SemanticAnalyzer
                     return new BoundLiteralExpression { Value = literal.Value, Type = TypeSymbol.Float, Span = literal.Span };
 
                 case StringLiteralExpression literal:
-                    return new BoundStringLiteralExpression { Value = literal.Value, Type = TypeSymbol.String, Span = literal.Span };
+                    return new BoundStringLiteralExpression { Value = literal.Value, Type = _compilation.StringType.Type, Span = literal.Span };
 
                 case CharLiteralExpression literal:
                     return new BoundLiteralExpression { Value = literal.Value, Type = TypeSymbol.Char, Span = literal.Span };
@@ -962,7 +1098,7 @@ internal sealed class SemanticAnalyzer
                     var nullKind = op == BinaryOperator.Equal ? BinaryKind.EqualReference : BinaryKind.NotEqualReference;
                     return new BoundBinaryExpression
                     {
-                        Operator = BoundBinaryOperator.Create(nullKind, TypeSymbol.Object, TypeSymbol.Object, TypeSymbol.Bool, TypeSymbol.Object),
+                        Operator = BoundBinaryOperator.Create(nullKind, _compilation.ObjectType.Type, _compilation.ObjectType.Type, TypeSymbol.Bool, _compilation.ObjectType.Type),
                         Left = left,
                         Right = right,
                         Type = TypeSymbol.Bool,
@@ -988,7 +1124,7 @@ internal sealed class SemanticAnalyzer
                 var referenceKind = op == BinaryOperator.Equal ? BinaryKind.EqualReference : BinaryKind.NotEqualReference;
                 return new BoundBinaryExpression
                 {
-                    Operator = BoundBinaryOperator.Create(referenceKind, TypeSymbol.Object, TypeSymbol.Object, TypeSymbol.Bool, TypeSymbol.Object),
+                    Operator = BoundBinaryOperator.Create(referenceKind, _compilation.ObjectType.Type, _compilation.ObjectType.Type, TypeSymbol.Bool, _compilation.ObjectType.Type),
                     Left = left,
                     Right = right,
                     Type = TypeSymbol.Bool,
@@ -1181,12 +1317,12 @@ internal sealed class SemanticAnalyzer
         /// </summary>
         private BoundExpression BindStringConcat(BoundExpression left, BoundExpression right, SourceSpan span)
         {
-            var template = new BoundStringLiteralExpression { Value = "{0}{1}", Type = TypeSymbol.String, Span = span };
+            var template = new BoundStringLiteralExpression { Value = "{0}{1}", Type = _compilation.StringType.Type, Span = span };
             return new BoundCallExpression
             {
                 Method = _compilation.RuntimeStringFormat,
                 Arguments = new BoundExpression[] { template, ToStringValue(left, span), ToStringValue(right, span) },
-                Type = TypeSymbol.String,
+                Type = _compilation.StringType.Type,
                 Span = span,
             };
         }
@@ -1224,7 +1360,7 @@ internal sealed class SemanticAnalyzer
             else if (expression.Type.IsVoid)
             {
                 Error(DiagnosticCodes.TypeMismatch, "void 表达式不能转换为字符串。", span);
-                return new BoundStringLiteralExpression { Value = string.Empty, Type = TypeSymbol.String, Span = span };
+                return new BoundStringLiteralExpression { Value = string.Empty, Type = _compilation.StringType.Type, Span = span };
             }
             else
             {
@@ -1235,7 +1371,7 @@ internal sealed class SemanticAnalyzer
             {
                 Method = format,
                 Arguments = new[] { expression },
-                Type = TypeSymbol.String,
+                Type = _compilation.StringType.Type,
                 Span = span,
             };
         }
@@ -1626,7 +1762,7 @@ internal sealed class SemanticAnalyzer
             }
 
             // 基类调用是静态绑定：即便方法本身是虚方法，也调用基类的实现。
-            return BindResolvedCall(baseMethod, ThisExpression(call.Span), call.Arguments, call.Span, call.Span);
+            return BindResolvedCall(baseMethod, ThisExpression(call.Span), call.Arguments, call.Span, call.Span, allowVirtualDispatch: false);
         }
 
         private BoundExpression BindBaseConstructorCall(CallExpression call)
@@ -1654,26 +1790,26 @@ internal sealed class SemanticAnalyzer
         /// 接口契约方法对应的 <see cref="MethodSymbol"/>：编译器在接口类型的方法表里预先生成，
         /// 携带接口槽位，从而在调用点生成虚分派。
         /// </summary>
-        private MethodSymbol FindInterfaceMethodSymbol(ClassInfo iface, InterfaceMethodSymbol contract)
+        private MethodSymbol FindInterfaceMethodSymbol(InterfaceMethodSymbol contract)
         {
-            var key = (iface, contract.Name, contract.Parameters.Count);
-            if (_interfaceMethodCache.TryGetValue(key, out var cached))
+            if (_interfaceMethodCache.TryGetValue(contract, out var cached))
             {
                 return cached;
             }
 
+            var iface = contract.DeclaringInterface;
             var symbol = new MethodSymbol(iface, contract.Name, contract.ReturnType, isStatic: false)
             {
                 Parameters = contract.Parameters,
                 IsVirtual = true,
-                VirtualSlot = contract.VirtualSlot,
+                VirtualSlot = iface.InterfaceSlotOffset + contract.VirtualSlot,
                 Span = iface.Span,
             };
-            _interfaceMethodCache[key] = symbol;
+            _interfaceMethodCache[contract] = symbol;
             return symbol;
         }
 
-        private readonly Dictionary<(ClassInfo, string, int), MethodSymbol> _interfaceMethodCache = new();
+        private readonly Dictionary<InterfaceMethodSymbol, MethodSymbol> _interfaceMethodCache = new();
 
         private BoundExpression BindMemberCall(MemberAccessExpression memberAccess, CallExpression call)
         {
@@ -1726,18 +1862,31 @@ internal sealed class SemanticAnalyzer
             // 接口类型上的调用：在接口的契约方法表中查找，并按接口槽位虚分派。
             if (classInfo.IsInterface)
             {
-                var contract = classInfo.InterfaceMethods.FirstOrDefault(m => m.Name == memberAccess.Member && m.Parameters.Count == call.Arguments.Count);
+                var contract = classInfo.FindInterfaceMethod(memberAccess.Member, call.Arguments.Count);
                 if (contract is null)
                 {
                     Error(DiagnosticCodes.UndefinedMember, "接口 '" + classInfo.Name + "' 没有方法 '" + memberAccess.Member + "'。", span);
                     return instance;
                 }
 
-                var interfaceMethod = FindInterfaceMethodSymbol(classInfo, contract);
+                var interfaceMethod = FindInterfaceMethodSymbol(contract);
                 return BindResolvedCall(interfaceMethod, instance, call.Arguments, span, span);
             }
 
-            var method = classInfo.FindMethodInHierarchy(memberAccess.Member, call.Arguments.Count);
+            var method = instance.Type.IsString
+                ? _compilation.FindMethod(classInfo.Name + "." + memberAccess.Member + "/" + call.Arguments.Count)
+                : classInfo.FindMethodInHierarchy(memberAccess.Member, call.Arguments.Count);
+            if (method is null)
+            {
+                // params 方法：实参数量 >= 固定参数数时也可匹配。
+                var paramsMethod = classInfo.FindMethodInHierarchy(memberAccess.Member);
+                if (paramsMethod is { } pm && pm.Parameters.Count > 0 && pm.Parameters[^1].IsParams &&
+                    call.Arguments.Count >= pm.Parameters.Count - 1)
+                {
+                    method = pm;
+                }
+            }
+
             if (method is null)
             {
                 var anyMethod = classInfo.FindMethodInHierarchy(memberAccess.Member);
@@ -1780,15 +1929,25 @@ internal sealed class SemanticAnalyzer
             BoundExpression? receiver,
             IReadOnlyList<Expression> argumentExpressions,
             SourceSpan nameSpan,
-            SourceSpan span)
+            SourceSpan span,
+            bool allowVirtualDispatch = true)
         {
             var boundArguments = new List<BoundExpression>();
-            var countMatches = argumentExpressions.Count == method.Parameters.Count;
+            var parameterCount = method.Parameters.Count;
+            var paramsParameter = parameterCount > 0 && method.Parameters[^1].IsParams
+                ? method.Parameters[^1]
+                : null;
+            var fixedCount = paramsParameter is null ? parameterCount : parameterCount - 1;
+
+            // params 调用：实参数量至少与固定参数一样多，多余的打包进数组。
+            var countMatches = paramsParameter is not null
+                ? argumentExpressions.Count >= fixedCount
+                : argumentExpressions.Count == parameterCount;
             if (!countMatches)
             {
                 Error(
                     DiagnosticCodes.WrongArgumentCount,
-                    "方法 '" + method.Name + "' 需要 " + method.Parameters.Count + " 个参数，但提供了 " + argumentExpressions.Count + " 个。",
+                    "方法 '" + method.Name + "' 需要 " + parameterCount + " 个参数，但提供了 " + argumentExpressions.Count + " 个。",
                     span);
             }
 
@@ -1800,24 +1959,56 @@ internal sealed class SemanticAnalyzer
                     continue;
                 }
 
-                if (i < method.Parameters.Count)
+                if (i < fixedCount)
                 {
-                    bound = BindImplicitConversion(bound, method.Parameters[i].Type, argumentExpressions[i].Span, "参数 '" + method.Parameters[i].Name + "'");
+                    bound = BindImplicitConversion(bound, method.Parameters[i].Type, argumentExpressions[i].Span, "参数 '" + method.Parameters[i].Name + "'") ?? bound;
+                }
+                else if (paramsParameter is not null && paramsParameter.Type.ElementType is { } elementType)
+                {
+                    bound = BindImplicitConversion(bound, elementType, argumentExpressions[i].Span, "params '" + paramsParameter.Name + "' 的元素") ?? bound;
                 }
 
                 boundArguments.Add(bound);
             }
 
-            // 补齐缺失 / 多余的参数（已报告错误，这里只保证树结构稳定）。
-            while (boundArguments.Count < method.Parameters.Count)
+            if (paramsParameter is not null && paramsParameter.Type.ElementType is { } paramsElementType)
             {
-                var parameter = method.Parameters[boundArguments.Count];
-                boundArguments.Add(new BoundLiteralExpression { Value = DefaultValueOf(parameter.Type), Type = parameter.Type, Span = span });
-            }
+                while (boundArguments.Count < fixedCount)
+                {
+                    var parameter = method.Parameters[boundArguments.Count];
+                    boundArguments.Add(new BoundLiteralExpression { Value = DefaultValueOf(parameter.Type), Type = parameter.Type, Span = span });
+                }
 
-            while (boundArguments.Count > method.Parameters.Count)
+                // 把第 fixedCount 个及之后的实参打包成一个新数组。
+                var packed = new List<BoundExpression>();
+                for (var i = fixedCount; i < boundArguments.Count; i++)
+                {
+                    packed.Add(boundArguments[i]);
+                }
+
+                boundArguments.RemoveRange(fixedCount, boundArguments.Count - fixedCount);
+                boundArguments.Add(new BoundNewArrayExpression
+                {
+                    ElementType = paramsElementType,
+                    Type = paramsParameter.Type,
+                    Length = new BoundLiteralExpression { Value = packed.Count, Type = TypeSymbol.Int, Span = span },
+                    Initializers = packed,
+                    Span = span,
+                });
+            }
+            else
             {
-                boundArguments.RemoveAt(boundArguments.Count - 1);
+                // 补齐缺失 / 多余的参数（已报告错误，这里只保证树结构稳定）。
+                while (boundArguments.Count < parameterCount)
+                {
+                    var parameter = method.Parameters[boundArguments.Count];
+                    boundArguments.Add(new BoundLiteralExpression { Value = DefaultValueOf(parameter.Type), Type = parameter.Type, Span = span });
+                }
+
+                while (boundArguments.Count > parameterCount)
+                {
+                    boundArguments.RemoveAt(boundArguments.Count - 1);
+                }
             }
 
             CheckAccess(method.IsStatic ? MemberVisibility.Public : MemberVisibility.Default, method.DeclaringType, nameSpan, "方法 '" + method.Name + "'");
@@ -1827,7 +2018,7 @@ internal sealed class SemanticAnalyzer
                 Method = method,
                 Receiver = receiver,
                 Arguments = boundArguments,
-                IsVirtualCall = method.IsVirtual && !method.IsStatic,
+                IsVirtualCall = allowVirtualDispatch && method.IsVirtual && !method.IsStatic,
                 Type = method.ReturnType,
                 Span = span,
             };
@@ -1898,10 +2089,10 @@ internal sealed class SemanticAnalyzer
                 value = new BoundCallExpression
                 {
                     Method = _compilation.RuntimeStringFormat,
-                    Arguments = new BoundExpression[] { new BoundStringLiteralExpression { Value = template.ToString(), Type = TypeSymbol.String, Span = call.Span } }
+                    Arguments = new BoundExpression[] { new BoundStringLiteralExpression { Value = template.ToString(), Type = _compilation.StringType.Type, Span = call.Span } }
                         .Concat(values)
                         .ToArray(),
-                    Type = TypeSymbol.String,
+                    Type = _compilation.StringType.Type,
                     Span = call.Span,
                 };
             }
@@ -2151,11 +2342,6 @@ internal sealed class SemanticAnalyzer
                 return expression;
             }
 
-            if (expression.Type.IsReferenceLike && target.IsReferenceLike && ReferenceEquals(expression.Type.ClassInfo, target.ClassInfo) && expression.Type.IsArray == target.IsArray)
-            {
-                return expression;
-            }
-
             if (target.IsAssignableFrom(expression.Type))
             {
                 return expression.Type.IsInt && target.IsFloat
@@ -2255,8 +2441,7 @@ internal sealed class SemanticAnalyzer
 
             if (target.IsReferenceLike && from.IsReferenceLike)
             {
-                if (!from.IsNullType() && !ClassHierarchy.IsDerivedFromOrImplements(from.ClassInfo!, target.ClassInfo!) &&
-                    !target.IsAssignableFrom(from))
+                if (!from.IsAssignableFrom(target))
                 {
                     Error(DiagnosticCodes.InvalidConversion, "类型 " + from + " 与 " + target + " 之间没有继承关系，无法转换。", span);
                 }
@@ -2299,7 +2484,7 @@ internal sealed class SemanticAnalyzer
                     BuiltInType.Int => TypeSymbol.Int,
                     BuiltInType.Float => TypeSymbol.Float,
                     BuiltInType.Bool => TypeSymbol.Bool,
-                    BuiltInType.String => TypeSymbol.String,
+                    BuiltInType.String => _compilation.StringType.Type,
                     BuiltInType.Char => TypeSymbol.Char,
                     BuiltInType.Void => TypeSymbol.Void,
                     _ => null,

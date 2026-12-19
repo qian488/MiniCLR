@@ -36,6 +36,98 @@ public class RegressionTests
     }
 
     [Test]
+    public void DerivedTypesCanPrecedeTheirBasesInSource()
+    {
+        var output = TestHost.Run("""
+            class Leaf extends Middle { int y = 7; override int F() { return base.F() + y; } }
+            class Middle extends Root { }
+            class Root { protected int x = 5; virtual int F() { return x; } }
+            Root value = new Leaf();
+            print(value.F());
+            """);
+
+        Assert.That(output, Is.EqualTo("12"));
+    }
+
+    [Test]
+    public void InheritedInterfaceMethodsUseEachContractSlot()
+    {
+        var output = TestHost.Run("""
+            interface IFirst { int Read(); }
+            interface ISecond { int Read(); }
+            interface IBoth extends IFirst, ISecond { }
+            class Derived extends Base { override int Read() { return 9; } }
+            class Base implements IBoth { virtual int Read() { return 4; } }
+            IFirst first = new Derived();
+            ISecond second = new Derived();
+            IBoth both = new Derived();
+            object boxed = new Derived();
+            print(first.Read());
+            print(second.Read());
+            print(both.Read());
+            print(boxed is ISecond);
+            """);
+
+        Assert.That(output, Is.EqualTo("999true"));
+    }
+
+    [Test]
+    public void CompiledProgramKeepsItsOwnTypeMetadata()
+    {
+        var first = TestHost.Compile("""
+            class Box { string text = "first"; virtual string Read() { return text; } }
+            Box[] boxes = new Box[1];
+            boxes[0] = new Box();
+            print(boxes[0].Read());
+            """);
+        var second = TestHost.Compile("class Box { float n = 2.5; } Box[] boxes = new Box[2];");
+        var firstBox = first.Compilation.Types["Box"];
+        var secondBox = second.Compilation.Types["Box"];
+        Assert.That(firstBox.Type.ClassInfo, Is.SameAs(firstBox));
+        Assert.That(secondBox.Type.ClassInfo, Is.SameAs(secondBox));
+        Assert.That(firstBox.Type, Is.Not.SameAs(secondBox.Type));
+        Assert.That(first.Compilation.StringType.Type, Is.Not.SameAs(second.Compilation.StringType.Type));
+        Assert.That(first.Image.TypeInfos.Single(t => t.Name == "Box[]").ElementType, Is.SameAs(firstBox.Type));
+
+        var image = MiniCLR.Vm.ImageBuilder.Build(first);
+        using var output = new StringWriter();
+        var vm = new MiniCLR.Vm.VirtualMachine(image, new MiniCLR.Vm.VirtualMachineOptions { Output = output });
+        var result = vm.Run();
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("first"));
+    }
+
+    [Test]
+    public void BothStringSubstringOverloadsResolve()
+    {
+        var output = TestHost.Run("""
+            string value = "abcd";
+            print(value.Substring(1));
+            print(value.Substring(1, 2));
+            """);
+
+        Assert.That(output, Is.EqualTo("bcdbc"));
+    }
+
+    [Test]
+    public void ExplicitReferenceCastChecksRuntimeType()
+    {
+        var output = TestHost.Run("""
+            class Base { int F() { return 1; } }
+            class Derived extends Base { int G() { return 2; } }
+            Base baseValue = new Derived();
+            Derived derived = (Derived)baseValue;
+            object boxed = new int[2];
+            int[] values = (int[])boxed;
+            print(derived.G());
+            print(values.Length);
+            """);
+
+        Assert.That(output, Is.EqualTo("22"));
+    }
+
+    [Test]
     public void ArrayLengthDoesNotLeakStackSlots()
     {
         var output = TestHost.Run("""

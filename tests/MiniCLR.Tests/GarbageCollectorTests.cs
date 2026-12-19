@@ -3,7 +3,7 @@ using MiniCLR.Vm;
 
 namespace MiniCLR.Tests;
 
-/// <summary>阶段 7：运行时对象模型与 Mark-Sweep 垃圾回收测试。</summary>
+/// <summary>运行时对象模型与标记压缩垃圾回收测试。</summary>
 [TestFixture]
 public class GarbageCollectorTests
 {
@@ -54,9 +54,11 @@ public class GarbageCollectorTests
     {
         var memory = new ManagedMemory();
         var collector = new MarkSweepCollector(memory);
-        var child = memory.NewObject(typeIndex: 0, dataSlots: 1);
-        var root = memory.NewObject(typeIndex: 0, dataSlots: 1);
+        var type = memory.Layouts.Add(new TypeLayout { Name = "Node", DataSlots = 1, ReferenceSlots = [0] });
+        var child = memory.NewObject(type, dataSlots: 1);
+        var root = memory.NewObject(type, dataSlots: 1);
         memory.Heap.SetSlot(root, HeapLayout.HeaderSlots, child.Index);
+        memory.Heap.SetSlot(child, HeapLayout.HeaderSlots, root.Index);
 
         var roots = new TestRoots();
         roots.Handles.Add(root.Index);
@@ -78,6 +80,68 @@ public class GarbageCollectorTests
         collector.Collect(roots);
 
         Assert.That(memory.Heap.GetString(text), Is.EqualTo("hello"));
+    }
+
+    [Test]
+    public void ReclaimsStringTableEntriesAndPreservesLiveExceptionMessages()
+    {
+        var memory = new ManagedMemory();
+        var collector = new MarkSweepCollector(memory);
+        var error = memory.NewException("keep me");
+        var roots = new TestRoots();
+        roots.Handles.Add(error.Index);
+
+        var first = memory.NewString("discard this");
+        var reusableIndex = memory.Heap.GetAux(first);
+        for (var i = 0; i < 4; i++)
+        {
+            Assert.That(collector.Collect(roots), Is.EqualTo(1));
+            Assert.That(memory.Heap.StringCount, Is.EqualTo(1));
+            Assert.That(memory.GetExceptionMessage(error), Is.EqualTo("keep me"));
+
+            var value = $"new string {i}";
+            var next = memory.NewString(value);
+            Assert.That(memory.Heap.GetAux(next), Is.EqualTo(reusableIndex));
+            Assert.That(memory.GetString(next), Is.EqualTo(value));
+        }
+    }
+
+    [Test]
+    public void PrimitiveArrayValuesDoNotKeepObjectsAlive()
+    {
+        var memory = new ManagedMemory();
+        var collector = new MarkSweepCollector(memory);
+        var type = memory.Layouts.Add(new TypeLayout
+        {
+            Name = "int[]",
+            DataSlots = 0,
+            ReferenceSlots = [],
+            ArrayElementSlotCount = 1,
+        });
+        var array = memory.NewArray(type, length: 1, elementSlots: 1);
+        var unrelated = memory.NewObject(typeIndex: -1, dataSlots: 0);
+        var roots = new TestRoots();
+        roots.Handles.Add(array.Index);
+        memory.Heap.SetSlot(array, HeapLayout.HeaderSlots, unrelated.Index);
+
+        Assert.That(collector.Collect(roots), Is.EqualTo(1));
+        Assert.That(memory.Heap.IsAlive(unrelated), Is.False);
+        Assert.That(memory.Heap.GetSlot(array, HeapLayout.HeaderSlots), Is.EqualTo(unrelated.Index));
+    }
+
+    [Test]
+    public void UnknownArrayLayoutsStillTracePotentialReferences()
+    {
+        var memory = new ManagedMemory();
+        var collector = new MarkSweepCollector(memory);
+        var child = memory.NewString("legacy element");
+        var array = memory.NewArray(arrayTypeIndex: -1, length: 1, elementSlots: 1);
+        var roots = new TestRoots();
+        roots.Handles.Add(array.Index);
+        memory.Heap.SetSlot(array, HeapLayout.HeaderSlots, child.Index);
+
+        Assert.That(collector.Collect(roots), Is.Zero);
+        Assert.That(memory.GetString(child), Is.EqualTo("legacy element"));
     }
 
     [Test]
@@ -153,6 +217,195 @@ public class GarbageCollectorTests
 
         Assert.That(result.Success, Is.True, result.ErrorMessage);
         Assert.That(output.ToString(), Is.EqualTo("42"));
+    }
+
+    /// <summary>
+    /// 回归：高频分配 + 多轮回收 + 两段循环时，长期存活数组曾被误回收
+    /// （RemoveAt 后 _startToIndex 序号失效，ClearObject 误清存活对象）。
+    /// </summary>
+    [Test]
+    public void LongLivedArraySurvivesManyCollectionsWithLowThreshold()
+    {
+        var output = new StringWriter();
+        var result = RunWithGcThreshold("""
+            int i = 0;
+            while (i < 500) { int[] t = new int[16]; i++; }
+            int[] keep = new int[4];
+            keep[2] = 77;
+            i = 0;
+            while (i < 500) { int[] t = new int[16]; i++; }
+            print(keep[2]);
+            """, gcThreshold: 256, output);
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("77"));
+        Assert.That(result.CollectionCount, Is.GreaterThan(3), "此用例应触发多轮回收");
+    }
+
+    /// <summary>
+    /// 数组对象头记录数组类型索引，GC 据此精确扫描引用元素；
+    /// 多轮回收后引用数组里的对象仍可达。
+    /// </summary>
+    [Test]
+    public void ReferenceArrayElementsSurviveManyCollections()
+    {
+        var output = new StringWriter();
+        var result = RunWithGcThreshold("""
+            class Box { int v; Box(int x) { v = x; } }
+            Box[] keep = new Box[4];
+            keep[0] = new Box(11);
+            keep[1] = new Box(22);
+            int i = 0;
+            while (i < 500) { int[] junk = new int[16]; i++; }
+            print(keep[0].v + keep[1].v);
+            """, gcThreshold: 128, output);
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("33"));
+        Assert.That(result.CollectionCount, Is.GreaterThan(3));
+    }
+
+    /// <summary>
+    /// 回归：删除中间对象后，存活对象的内容不得在后续回收中被误清。
+    /// </summary>
+    [Test]
+    public void SurvivingObjectContentIntactAfterIndexCompaction()
+    {
+        var memory = new ManagedMemory();
+        var collector = new MarkSweepCollector(memory);
+        var first = memory.NewObject(typeIndex: 0, dataSlots: 9);
+        var keep = memory.NewObject(typeIndex: 0, dataSlots: 1);
+        var sentinel = memory.NewObject(typeIndex: 0, dataSlots: 2);
+        memory.Heap.SetSlot(keep, HeapLayout.HeaderSlots, 9999);
+        memory.Heap.SetSlot(sentinel, HeapLayout.HeaderSlots + 1, 8888);
+
+        var roots = new TestRoots();
+        roots.Handles.Add(keep.Index);
+        roots.Handles.Add(sentinel.Index);
+
+        Assert.That(collector.Collect(roots), Is.EqualTo(1));
+        Assert.That(memory.Heap.IsAlive(first), Is.False);
+        Assert.That(memory.Heap.GetObjectSize(keep), Is.EqualTo(HeapLayout.HeaderSlots + 1));
+        Assert.That(memory.Heap.GetObjectSize(sentinel), Is.EqualTo(HeapLayout.HeaderSlots + 2));
+
+        roots.Handles.Remove(keep.Index);
+        for (var i = 0; i < 4; i++)
+        {
+            var tail = memory.NewObject(typeIndex: 0, dataSlots: 1);
+            collector.Collect(roots);
+            Assert.That(memory.Heap.IsAlive(tail), Is.False);
+            Assert.That(memory.Heap.GetSlot(sentinel, HeapLayout.HeaderSlots + 1), Is.EqualTo(8888));
+            Assert.That(memory.Heap.HeapSize, Is.EqualTo(1 + HeapLayout.HeaderSlots + 2));
+        }
+    }
+
+    [Test]
+    public void CompactsInteriorHolesAndRetainsHandlesAndObjectData()
+    {
+        var memory = new ManagedMemory(initialSlots: 64);
+        var heap = memory.Heap;
+        var type = memory.Layouts.Add(new TypeLayout { Name = "Node", DataSlots = 2, ReferenceSlots = [0] });
+        var collector = new MarkSweepCollector(memory);
+        var head = memory.NewObject(type, dataSlots: 2);
+        var unrelated = memory.NewArray(arrayTypeIndex: -1, length: 4096, elementSlots: 2);
+        var tail = memory.NewObject(type, dataSlots: 2);
+        var text = memory.NewString("still alive");
+        heap.SetSlot(head, HeapLayout.HeaderSlots, tail.Index);
+        heap.SetSlot(tail, HeapLayout.HeaderSlots, text.Index);
+        heap.SetSlot(tail, HeapLayout.HeaderSlots + 1, 321);
+        var roots = new TestRoots();
+        roots.Handles.Add(head.Index);
+
+        Assert.That(heap.CapacitySlots, Is.GreaterThanOrEqualTo(8192));
+        Assert.That(collector.Collect(roots), Is.EqualTo(1));
+        Assert.That(heap.IsAlive(unrelated), Is.False);
+        Assert.That(heap.HeapSize, Is.EqualTo(1 + 3 * HeapLayout.HeaderSlots + 4));
+        Assert.That(heap.CapacitySlots, Is.EqualTo(65));
+        Assert.That(heap.ReadSlot(1 + HeapLayout.HeaderSlots + 2), Is.EqualTo(type));
+        Assert.That(heap.GetSlot(head, HeapLayout.HeaderSlots), Is.EqualTo(tail.Index));
+        Assert.That(heap.GetSlot(tail, HeapLayout.HeaderSlots + 1), Is.EqualTo(321));
+        Assert.That(memory.GetString(text), Is.EqualTo("still alive"));
+
+        var fresh = memory.NewObject(type, dataSlots: 2);
+        Assert.That(heap.GetSlot(fresh, HeapLayout.HeaderSlots), Is.Zero);
+        Assert.That(heap.GetSlot(fresh, HeapLayout.HeaderSlots + 1), Is.Zero);
+        Assert.That(collector.Collect(roots), Is.EqualTo(1));
+        Assert.That(heap.EnumerateObjects().Select(o => o.Reference), Is.EqualTo(new[] { head, tail, text }));
+    }
+
+    [Test]
+    public void CompactionHandlesOverlappingMovesAndZeroesTheFreedTail()
+    {
+        var memory = new ManagedMemory(initialSlots: 64);
+        var heap = memory.Heap;
+        heap.Allocate(17, 0, 0);
+        var values = memory.NewArray(arrayTypeIndex: -1, length: 10, elementSlots: 1);
+        var expected = Enumerable.Range(100, 10).ToArray();
+        for (var i = 0; i < expected.Length; i++)
+        {
+            heap.SetSlot(values, HeapLayout.HeaderSlots + i, expected[i]);
+        }
+
+        var roots = new TestRoots();
+        roots.Handles.Add(values.Index);
+        Assert.That(new MarkSweepCollector(memory).Collect(roots), Is.EqualTo(1));
+        Assert.That(heap.HeapSize, Is.EqualTo(1 + HeapLayout.HeaderSlots + 10));
+        Assert.That(heap.GetArrayLength(values), Is.EqualTo(10));
+        Assert.That(Enumerable.Range(0, 10).Select(i => heap.GetSlot(values, HeapLayout.HeaderSlots + i)), Is.EqualTo(expected));
+        Assert.That(Enumerable.Range(heap.HeapSize, HeapLayout.HeaderSlots).Select(heap.ReadSlot), Is.All.Zero);
+    }
+
+    [Test]
+    public void RepeatedInteriorGarbageDoesNotIncreaseTheHeapHighWaterMark()
+    {
+        var memory = new ManagedMemory(initialSlots: 64);
+        var heap = memory.Heap;
+        var collector = new MarkSweepCollector(memory);
+        var roots = new TestRoots();
+        var live = memory.NewObject(typeIndex: 0, dataSlots: 1);
+        roots.Handles.Add(live.Index);
+
+        for (var i = 0; i < 100; i++)
+        {
+            memory.NewArray(arrayTypeIndex: -1, length: 1000, elementSlots: 1);
+            var next = memory.NewObject(typeIndex: 0, dataSlots: 1);
+            heap.SetSlot(next, HeapLayout.HeaderSlots, -i);
+            roots.Handles.Remove(live.Index);
+            roots.Handles.Add(next.Index);
+            live = next;
+
+            Assert.That(collector.Collect(roots), Is.EqualTo(2));
+            Assert.That(heap.HeapSize, Is.EqualTo(1 + HeapLayout.HeaderSlots + 1));
+            Assert.That(heap.LiveObjectCount, Is.EqualTo(1));
+            Assert.That(heap.GetSlot(live, HeapLayout.HeaderSlots), Is.EqualTo(-i));
+        }
+    }
+
+    [Test]
+    public void ClearObjectAndRemoveDeadObjectsCompactWithoutDroppingOtherObjects()
+    {
+        var memory = new ManagedMemory(initialSlots: 64);
+        var heap = memory.Heap;
+        var discarded = memory.NewString("discarded");
+        var reusedStringIndex = heap.GetAux(discarded);
+        var survivor = memory.NewString("survivor");
+
+        heap.ClearObject(discarded);
+        heap.ClearObject(discarded);
+        Assert.That(heap.GetTypeIndex(discarded), Is.EqualTo(HeapLayout.DeadTypeMarker));
+        Assert.That(heap.StringCount, Is.EqualTo(1));
+        Assert.That(heap.RemoveDeadObjects(), Is.EqualTo(1));
+        Assert.That(heap.IsAlive(discarded), Is.False);
+        Assert.That(heap.HasFlag(discarded, HeapLayout.FlagString), Is.False);
+        Assert.That(heap.GetObjectSize(discarded), Is.Zero);
+        Assert.That(heap.HeapSize, Is.EqualTo(1 + HeapLayout.HeaderSlots));
+        Assert.That(memory.GetString(survivor), Is.EqualTo("survivor"));
+        Assert.That(heap.GetAux(memory.NewString("replacement")), Is.EqualTo(reusedStringIndex));
+
+        var roots = new TestRoots();
+        roots.Handles.Add(survivor.Index);
+        Assert.That(new MarkSweepCollector(memory).Collect(roots), Is.EqualTo(1));
+        Assert.That(memory.GetString(survivor), Is.EqualTo("survivor"));
     }
 
     private static bool IsLive(ManagedMemory memory, ObjectRef reference) =>

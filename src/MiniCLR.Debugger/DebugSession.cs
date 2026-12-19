@@ -88,9 +88,13 @@ public sealed class DebugSession
     private readonly Dictionary<string, HashSet<int>> _breakpoints = new(StringComparer.Ordinal);
     private readonly HashSet<string> _globalBreakpoints = new(StringComparer.Ordinal);
     private readonly HashSet<int> _globalBreakpointLines = new();
+    private readonly Dictionary<int, Frame> _methodBreakpointFrames = new();
 
     private DebugPauseReason? _pendingStep;
     private int _stepDepth;
+    private Frame? _pausedFrame;
+    private (Frame Frame, int Pc)? _resumeFrom;
+    private (Frame Frame, int Line, int Pc)? _continuingLine;
 
     /// <summary>创建调试会话并安装钩子。</summary>
     public DebugSession(VirtualMachine vm)
@@ -129,7 +133,7 @@ public sealed class DebugSession
     /// <summary>在所有方法上设置断点（行号匹配）。</summary>
     public void AddGlobalBreakpoint(int line) => _globalBreakpointLines.Add(line);
 
-    /// <summary>按方法名设置断点（该方法的第 1 行起全部命中时需显式给行号）。</summary>
+    /// <summary>进入指定方法时暂停。</summary>
     public void AddMethodBreakpoint(string methodName) => _globalBreakpoints.Add(methodName);
 
     /// <summary>删除断点。</summary>
@@ -142,54 +146,37 @@ public sealed class DebugSession
         _breakpoints.Clear();
         _globalBreakpoints.Clear();
         _globalBreakpointLines.Clear();
+        _methodBreakpointFrames.Clear();
     }
 
     /// <summary>单步进入：执行一条指令。</summary>
-    public void StepIn()
-    {
-        _pendingStep = DebugPauseReason.StepIn;
-        _stepDepth = _vm.CallStack.Count;
-        IsPaused = false;
-        _vm.SetDebugHook(OnInstruction);
-    }
+    public void StepIn() => PrepareResume(DebugPauseReason.StepIn, _vm.CallStack.Count);
 
     /// <summary>单步跳过：执行到同一帧的下一行。</summary>
-    public void StepOver()
-    {
-        _pendingStep = DebugPauseReason.StepOver;
-        _stepDepth = _vm.CallStack.Count;
-        IsPaused = false;
-    }
+    public void StepOver() => PrepareResume(DebugPauseReason.StepOver, Math.Max(1, _vm.CallStack.Count));
 
     /// <summary>单步跳出：执行到当前帧返回之后。</summary>
-    public void StepOut()
-    {
-        _pendingStep = DebugPauseReason.StepOut;
-        _stepDepth = _vm.CallStack.Count - 1;
-        IsPaused = false;
-    }
+    public void StepOut() => PrepareResume(DebugPauseReason.StepOut, _vm.CallStack.Count - 1);
 
     /// <summary>继续执行（直到下一个断点或程序结束）。</summary>
     public ExecutionResult Continue()
     {
-        _pendingStep = null;
-        IsPaused = false;
-
-        // 不要在刚刚暂停的同一条指令上再次停下：让钩子在恢复后的第一条指令上放行。
-        _resumeFrom = Current is { } current ? (current.MethodName, current.Pc) : null;
-
-        // 继续执行时忽略当前源码行的其余指令，避免一行对应多条指令时反复停在同一行。
-        _continuingLine = Current is { } paused ? (paused.MethodName, paused.Line) : null;
+        PrepareResume(step: null, depth: 0);
         return _vm.Resume();
     }
 
-    /// <summary>暂停位置（方法名 + 指令指针）：恢复执行时跳过这一次重新命中，避免原地死循环。</summary>
-    private (string MethodName, int Pc)? _resumeFrom;
+    private void PrepareResume(DebugPauseReason? step, int depth)
+    {
+        if (IsPaused && Current is { } state && _pausedFrame is { } frame)
+        {
+            _resumeFrom = (frame, state.Pc);
+            _continuingLine = (frame, state.Line, state.Pc);
+        }
 
-    /// <summary>继续执行时需要跳过的源码行（同一行余下指令不再打断）。</summary>
-    private (string MethodName, int Line)? _continuingLine;
-
-
+        _pendingStep = step;
+        _stepDepth = depth;
+        IsPaused = false;
+    }
 
     /// <summary>取得当前帧的变量。</summary>
     public IReadOnlyList<DebugVariable> InspectVariables()
@@ -233,7 +220,7 @@ public sealed class DebugSession
             {
                 Name = name,
                 TypeName = typeName,
-                Value = FormatSlot(address >= 0 && address < ushort.MaxValue ? _vm.ReadSlot(address) : 0),
+                Value = FormatSlot(address >= 0 && address < _vm.StackDepth ? _vm.ReadSlot(address) : 0),
             };
         }
     }
@@ -264,38 +251,42 @@ public sealed class DebugSession
         var line = instruction.SourceLine;
         var methodName = frame.Method.Name;
         var depth = vm.CallStack.Count;
+        var pc = frame.Pc - 1;
 
-        // 恢复执行后的第一条指令如果正是刚刚暂停的那条，直接放行，避免原地死循环。
-        // 说明：暂停时已经把 Pc 记成「下一条待执行指令」的偏移；恢复执行时钩子再次被调用时
-        // frame.Pc 已经由解释循环自增到这条指令之后，因此比较 frame.Pc 即可。
-
-        // 恢复执行：跳过刚刚暂停的那条指令，并在继续执行时忽略同一源码行的其余指令，
-        // 避免一行对应多条指令时反复停在同一行（断点语义：每行只停一次）。
         if (_resumeFrom is { } resumeFrom)
         {
             _resumeFrom = null;
-            if (resumeFrom.MethodName == methodName && resumeFrom.Pc == frame.Pc - 1)
+            if (resumeFrom.Frame == frame && resumeFrom.Pc == pc)
             {
                 return DebugHookResult.Continue;
             }
         }
 
-        if (_continuingLine is { } continuingLine)
+        var continuingSameLine = false;
+        if (_continuingLine is { } continuingLine && continuingLine.Frame == frame)
         {
-            if (continuingLine.MethodName == methodName && continuingLine.Line == line)
+            // 同一帧按顺序执行该行时只命中一次，跳回本行则代表再次执行。
+            continuingSameLine = continuingLine.Line == line && pc > continuingLine.Pc;
+            if (continuingSameLine)
             {
-                return DebugHookResult.Continue;
+                _continuingLine = (frame, line, pc);
             }
-
-            // 已经离开那一行：恢复正常的断点 / 单步判定。
-            _continuingLine = null;
+            else
+            {
+                _continuingLine = null;
+            }
         }
 
         DebugPauseReason? reason = null;
+        var methodBreakpoint = pc == 0 && _globalBreakpoints.Contains(methodName) &&
+                               (!_methodBreakpointFrames.TryGetValue(depth, out var previousFrame) || previousFrame != frame);
+        if (methodBreakpoint)
+        {
+            _methodBreakpointFrames[depth] = frame;
+        }
 
-        if (_globalBreakpointLines.Contains(line) ||
-            _globalBreakpoints.Contains(methodName) ||
-            (_breakpoints.TryGetValue(methodName, out var lines) && lines.Contains(line)))
+        if (methodBreakpoint || (!continuingSameLine && (_globalBreakpointLines.Contains(line) ||
+            (_breakpoints.TryGetValue(methodName, out var lines) && lines.Contains(line)))))
         {
             reason = DebugPauseReason.Breakpoint;
         }
@@ -304,7 +295,7 @@ public sealed class DebugSession
             reason = step switch
             {
                 DebugPauseReason.StepIn => DebugPauseReason.StepIn,
-                DebugPauseReason.StepOver when depth <= _stepDepth => DebugPauseReason.StepOver,
+                DebugPauseReason.StepOver when depth < _stepDepth || (depth == _stepDepth && !continuingSameLine) => DebugPauseReason.StepOver,
                 DebugPauseReason.StepOut when depth <= _stepDepth => DebugPauseReason.StepOut,
                 _ => null,
             };
@@ -316,26 +307,24 @@ public sealed class DebugSession
         }
 
         _pendingStep = null;
+        _pausedFrame = frame;
         IsPaused = true;
         var state = new DebugState
         {
             Reason = reason.Value,
             MethodName = methodName,
             Line = line,
-            Pc = frame.Pc - 1,
+            Pc = pc,
             CallStack = vm.GetStackTrace()
                 .Select(f => new DebugFrameInfo { MethodName = f.Method.Name, Line = f.Line })
                 .ToArray(),
             Variables = InspectVariables(),
-            InstructionCount = vm.InstructionCount,
+            InstructionCount = vm.InstructionCount - 1,
         };
 
         Current = state;
         History.Add(state);
 
-        // 断点暂停：重新执行本指令；单步暂停：直接执行本指令。
-        return reason.Value == DebugPauseReason.Breakpoint
-            ? DebugHookResult.PauseBefore
-            : DebugHookResult.PauseAfter;
+        return DebugHookResult.PauseBefore;
     }
 }

@@ -46,7 +46,7 @@ dotnet src/MiniCLR.Cli/bin/Release/net8.0/miniclr.dll trace samples/basics.mc
 交互式调试（`-b 方法:行` 或 `-b 方法名`）：
 
 ```powershell
-dotnet src/MiniCLR.Cli/bin/Release/net8.0/miniclr.dll debug samples/oop.mc -b <main>:66
+dotnet src/MiniCLR.Cli/bin/Release/net8.0/miniclr.dll debug samples/oop.mc -b '<main>:66'
 ```
 
 ```
@@ -84,14 +84,15 @@ print(player.hp);      // 80
 除此之外还支持：
 
 - **类型**：`int` `float` `bool` `char` `string` `T[]` 类与接口
-- **控制流**：`if/else`、`while`、`for`、`foreach`、`break`、`continue`
+- **控制流**：`if/else`、`switch/case/default`、`while`、`for`、`foreach`、`break`、`continue`
 - **面向对象**：字段、方法、构造函数（含 `: base(...)`）、静态成员、
   属性（含自动属性）、继承、`virtual/override` 虚分派、`interface`
-- **异常**：`try/catch/finally`、`throw new exception("...")`、
+- **异常**：`try/catch/finally`、跨方法异常传播、`throw new exception("...")`、
   内建异常（空引用 / 越界 / 除零 / 栈溢出 / 类型转换 / 断言）
 - **字符串**：拼接、`Length`、`ToUpper`、`Substring`、`IndexOf`、`Contains`、
-  `Split` 等 12 个内建方法
-- **垃圾回收**：精确 Mark-Sweep，自动按堆高水位触发
+  `Split` 等 12 个内建方法；`==` 按内容比较
+- **方法**：`params` 可变参数（尾部实参自动打包为数组）
+- **垃圾回收**：自动触发标记压缩 GC，整理堆中间的空洞并释放宿主字符串，存活对象的句柄保持稳定
 
 ---
 
@@ -101,11 +102,11 @@ print(player.hp);      // 80
 MiniCLR.sln
 ├── src/
 │   ├── MiniCLR.Core/      编译器：词法 → 语法 → 语义 → 字节码
-│   ├── MiniCLR.Runtime/   运行时：槽位堆、对象布局、Mark-Sweep GC
+│   ├── MiniCLR.Runtime/   运行时：槽位堆、对象布局、标记压缩 GC
 │   ├── MiniCLR.Vm/        虚拟机：指令分发、求值栈、调用栈、内建方法
 │   ├── MiniCLR.Debugger/  调试器：断点、单步、变量与调用栈检查
 │   └── MiniCLR.Cli/       命令行工具 miniclr
-├── tests/MiniCLR.Tests/   112 个 NUnit 测试
+├── tests/MiniCLR.Tests/   NUnit 测试
 ├── tools/MiniCLR.TestRunner/  进程内 NUnit 运行器（见「测试」一节）
 ├── samples/*.mc           示例程序
 ├── docs/                  架构、语言参考、字节码参考、开发路线
@@ -122,7 +123,7 @@ MiniCLR.sln
 | Bytecode | 自定义指令集（见 [docs/bytecode.md](docs/bytecode.md)） |
 | VM | Stack-based VM，指令数组 + 求值栈 + 调用栈 |
 | Runtime | 槽位堆 + 对象头布局 |
-| GC | 精确 Mark-Sweep（按类型布局扫描引用槽） |
+| GC | Mark-Compact（保守扫描根，按类型布局扫描对象） |
 | Debugger | 指令级钩子，断点 / 单步 / 变量检查 |
 
 ---
@@ -152,21 +153,11 @@ miniclr <命令> <文件.mc> [选项]
 pwsh ./run-tests.ps1                       # 构建 + 全量测试
 pwsh ./run-tests.ps1 -Filter Regression    # 只跑回归测试
 pwsh ./run-tests.ps1 -NoBuild              # 跳过构建
+pwsh ./run-tests.ps1 -NoBuild -Filter BenchmarkInterpretedLoop -Diagnose
 ```
 
-```
-Passed: 112, Failed: 0, Skipped: 0, Total: 112
-```
-
-覆盖范围：词法、语法与错误恢复、语义检查与诊断码、字节码不变量、端到端执行、
-GC 存活与回收、调试器断点单步、已修复缺陷回归、示例程序输出。
-
-> **为什么不用 `dotnet test`？**
-> 本项目的开发环境禁止 `Process.EnableRaisingEvents`（`Win32Exception(5)`），
-> VSTest 的 `testhost` 无法启动。仓库自带 `tools/MiniCLR.TestRunner`
-> （进程内加载测试程序集），用法与输出形式与 `dotnet test` 等价。
-> 同理，`dotnet build MiniCLR.sln` 在该环境会在 `ValidateSolutionConfiguration`
-> 阶段静默失败（0 错误但退出码 1），所以脚本改为逐个构建工程。
+`-Filter` 按测试全名做不区分大小写的子串匹配。`-Diagnose` 显示测试输出，包括性能用例的指令数、吞吐和 GC 次数。
+脚本优先构建解决方案，失败时逐个构建工程。测试通过进程内 NUnit 运行器执行，兼容无法启动 VSTest `testhost` 的受限环境。
 
 ---
 
@@ -201,12 +192,10 @@ GC 存活与回收、调试器断点单步、已修复缺陷回归、示例程�
 
 **浮点占两个槽。** 求值栈是 4 字节槽数组，双精度需要两槽，这在指令层面是可见的真实细节。
 
-**暂停不能吞指令。** 调试钩子返回 `PauseBefore` 时解释循环会回退 `Pc`，
-保证恢复执行时重新取到同一条指令；单步则返回 `PauseAfter` 直接执行。
-这个区分是调试器正确性的关键。
+**断点和单步共用指令前暂停。** 恢复时先执行暂停位置的指令。`step` 执行一条指令，
+`next` 在当前帧的下一处源码行停下，`out` 在返回调用者时停下。
 
-**GC 用显式死亡标记。** 类型索引 `0`（`object`）是合法值，所以「已回收」不能用
-清零点位表示，而用 `DeadTypeMarker`（`int.MinValue`）。
+**对象句柄独立于槽位地址。** GC 搬移存活对象时更新句柄映射，栈、静态字段及对象内部保存的引用可以继续使用。
 
 更详细的说明见 [docs/architecture.md](docs/architecture.md)。
 
@@ -215,15 +204,12 @@ GC 存活与回收、调试器断点单步、已修复缺陷回归、示例程�
 ## 已知限制
 
 - 纯解释执行，无 JIT / 寄存器分配
-- GC 不压缩堆（只收缩堆顶），存在碎片
+- GC 在安全点暂停解释执行，并保守扫描栈和静态存储中的候选句柄
 - 静态初始化在程序启动时全部执行（非惰性）
-- 不支持：三元运算符、顶层函数、方法重载、泛型、委托、`struct`、命名空间
+- 不支持：三元运算符、顶层函数、方法重载、泛型（含泛型容器，`Box<T>` 会给出
+  `MC1004` 明确诊断）、委托、`struct`、命名空间
 
-这些限制都在编译期或文档中显式说明，不会静默产生错误结果。
-
-> **⚠️ 已知缺陷**：在高频分配叠加多轮 GC 的场景下，存在**存活数组被误回收**的问题。
-> 复现条件、已排除项与排查建议记录在 [docs/known-issues.md](docs/known-issues.md)。
-> 常规程序（包括全部示例与测试）不受影响，但长循环分配密集的负载需要留意。
+异常处理、GC 和语言子集的边界见 [docs/known-issues.md](docs/known-issues.md)。
 
 ---
 

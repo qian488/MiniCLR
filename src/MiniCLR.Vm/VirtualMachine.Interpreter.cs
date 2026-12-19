@@ -12,45 +12,44 @@ public sealed partial class VirtualMachine
 
     private void InterpreterLoop()
     {
-        while (_callStack.Count > 0)
+        var trace = _options.Trace;
+        var maxInstructions = _options.MaxInstructions;
+        while (_callStack.Count > 0 || TryPushStartupFrame())
         {
             var frame = Top;
             var instructions = frame.Method.Instructions;
-            if (frame.Pc < 0 || frame.Pc >= instructions.Length)
+            var pc = frame.Pc;
+            if ((uint)pc >= (uint)instructions.Length)
             {
                 throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "指令指针越界（" + frame.Method.Name + "）。");
             }
 
-            var instruction = instructions[frame.Pc];
-            frame.Pc++;
+            var instruction = instructions[pc];
+            frame.Pc = pc + 1;
             _instructionCount++;
 
-            if (_options.Trace)
+            // 取指时记录源码位置：异常传播会弹出调用栈，构造诊断时无法再取当前帧。
+            if (instruction.SourceLine > 0)
             {
-                _options.Output.WriteLine("[trace] #" + _instructionCount + " " + frame.Method.Name + " pc=" + (frame.Pc - 1) + " " + instruction.OpCode + " " + instruction.Operand + " sp=" + _sp);
+                _lastInstructionSourceLine = instruction.SourceLine;
             }
 
-            // 调试钩子：在每条指令执行前询问是否暂停（断点 / 单步）。
-            // 断点暂停：本指令尚未执行，回退指令指针，恢复执行时重新取到同一条指令；
-            // 单步暂停：用户已经「前进」了一步，本指令应当在恢复后执行，因此不回退。
-            if (_debugHook is not null)
+            if (trace)
             {
-                var action = _debugHook(this, frame, instruction);
-                if (action != DebugHookResult.Continue)
-                {
-                    if (action == DebugHookResult.PauseBefore)
-                    {
-                        frame.Pc--;
-                        _instructionCount--;
-                    }
-
-                    return;
-                }
+                _options.Output.WriteLine("[trace] #" + _instructionCount + " " + frame.Method.Name + " pc=" + pc + " " + instruction.OpCode + " " + instruction.Operand + " sp=" + _sp);
             }
 
-            if (_options.MaxInstructions > 0 && _instructionCount > _options.MaxInstructions)
+            var debugAction = _debugHook?.Invoke(this, frame, instruction) ?? DebugHookResult.Continue;
+            if (debugAction == DebugHookResult.PauseBefore)
             {
-                throw new VmRuntimeException(RuntimeExceptionKind.StackOverflow, "已执行指令数超过上限 " + _options.MaxInstructions + "。");
+                frame.Pc = pc;
+                _instructionCount--;
+                return;
+            }
+
+            if (maxInstructions > 0 && _instructionCount > maxInstructions)
+            {
+                throw new VmRuntimeException(RuntimeExceptionKind.StackOverflow, "已执行指令数超过上限 " + maxInstructions + "。");
             }
 
             try
@@ -59,7 +58,13 @@ public sealed partial class VirtualMachine
             }
             catch (VmRuntimeException ex) when (ex.Kind != RuntimeExceptionKind.StackOverflow || _callStack.Count > 0)
             {
-                ThrowException(CreateException(ex.Kind, ex.Message));
+                ThrowException(CreateException(ex.Kind, ex.Message), _lastInstructionSourceLine);
+                MaybeCollect();
+            }
+
+            if (debugAction == DebugHookResult.PauseAfter)
+            {
+                return;
             }
         }
     }
@@ -94,6 +99,7 @@ public sealed partial class VirtualMachine
 
             case OpCode.LdcString:
                 PushRef(_memory.NewString(_image.Strings[instruction.Operand]));
+                MaybeCollect();
                 return;
 
             case OpCode.LdcNull:
@@ -104,44 +110,47 @@ public sealed partial class VirtualMachine
             case OpCode.LdLoc:
                 {
                     // 操作数低 16 位为槽位号，16~23 位为宽度（float 为 2）。
-                    var slot = instruction.Operand & 0xFFFF;
+                    var address = frame.SlotBase + (instruction.Operand & 0xFFFF);
                     var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
-                    for (var i = 0; i < width; i++)
+                    if (width == 1)
                     {
-                        PushSlot(GetLocal(slot + i));
+                        PushSlot(_stack[address]);
+                        return;
                     }
 
+                    EnsureStack(width);
+                    Array.Copy(_stack, address, _stack, _sp, width);
+                    _sp += width;
+                    UpdatePeakStackDepth();
                     return;
                 }
 
             case OpCode.StLoc:
                 {
-                    var slot = instruction.Operand & 0xFFFF;
+                    var address = frame.SlotBase + (instruction.Operand & 0xFFFF);
                     var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
-                    var values = new int[width];
-                    for (var i = width - 1; i >= 0; i--)
+                    if (width == 1)
                     {
-                        values[i] = PopSlot();
+                        _stack[address] = PopSlot();
+                        return;
                     }
 
-                    for (var i = 0; i < width; i++)
-                    {
-                        SetLocal(slot + i, values[i]);
-                    }
-
+                    var valueStart = _sp - width;
+                    Array.Copy(_stack, valueStart, _stack, address, width);
+                    _sp = valueStart;
                     return;
                 }
 
             case OpCode.LdArg:
-                PushSlot(GetArgument(instruction.Operand));
+                PushSlot(_stack[frame.SlotBase + instruction.Operand]);
                 return;
 
             case OpCode.StArg:
-                SetArgument(instruction.Operand, PopSlot());
+                _stack[frame.SlotBase + instruction.Operand] = PopSlot();
                 return;
 
             case OpCode.LdThis:
-                PushSlot(GetThis());
+                PushSlot(_stack[frame.SlotBase]);
                 return;
 
             // ---------------------------------------------------------------- 字段 ----------------------------------------------------------------
@@ -212,9 +221,27 @@ public sealed partial class VirtualMachine
                         throw new VmRuntimeException(RuntimeExceptionKind.IndexOutOfRange, "数组长度不能为负数：" + length + "。");
                     }
 
-                    // 操作数是元素槽数（float 为 2，其余为 1）。
-                    var slots = Math.Max(1, instruction.Operand);
-                    PushRef(_memory.Heap.Allocate(-1, HeapLayout.FlagArray, checked(length * slots), aux: length));
+                    // 操作数：低 8 位 = 元素槽数（float 为 2），高位 = 数组类型索引。
+                    // 数组类型写入对象头后，GC 可按该类型布局精确扫描引用元素。
+                    var slots = Math.Max(1, instruction.Operand & 0xFF);
+                    var arrayTypeIndex = instruction.Operand >> 8;
+                    var dataSlots = (long)length * slots;
+                    var objectSlots = HeapLayout.HeaderSlots + dataSlots;
+                    var heap = _memory.Heap;
+                    if (heap.HeapSize + objectSlots > Array.MaxLength)
+                    {
+                        if (objectSlots < Array.MaxLength)
+                        {
+                            CollectGarbage();
+                        }
+
+                        if (heap.HeapSize + objectSlots > Array.MaxLength)
+                        {
+                            throw new VmRuntimeException(RuntimeExceptionKind.IndexOutOfRange, "数组长度超出可用的堆槽位：" + length + "。");
+                        }
+                    }
+
+                    PushRef(heap.Allocate(arrayTypeIndex, HeapLayout.FlagArray, (int)dataSlots, aux: length));
                     MaybeCollect();
                     return;
                 }
@@ -279,6 +306,7 @@ public sealed partial class VirtualMachine
                         var messageRef = PopRef();
                         var exception = CreateException(RuntimeExceptionKind.User, messageRef.IsNull ? null : _memory.GetString(messageRef));
                         PushRef(exception);
+                        MaybeCollect();
                         return;
                     }
 
@@ -286,7 +314,8 @@ public sealed partial class VirtualMachine
                     var reference = _memory.NewObject(constructor.OwnerTypeIndex, type.InstanceSlotCount);
 
                     // 此时栈上只有构造函数的显式实参（不含 this），因此起点按参数槽数计算。
-                    var explicitArgumentSlots = constructor.AbsoluteArgumentSlots - 1;
+                    var argumentSlots = constructor.AbsoluteArgumentSlots;
+                    var explicitArgumentSlots = argumentSlots - 1;
                     var start = _sp - explicitArgumentSlots;
                     EnsureStack(1);
 
@@ -297,13 +326,10 @@ public sealed partial class VirtualMachine
 
                     _stack[start] = reference.Index;
                     _sp++;
-                    if (_sp > _peakSp)
-                    {
-                        _peakSp = _sp;
-                    }
+                    UpdatePeakStackDepth();
 
                     var returnPc = Top.Pc;
-                    PushFrame(constructor, constructor.AbsoluteArgumentSlots, returnPc, start, isEntry: false);
+                    PushFrame(constructor, argumentSlots, returnPc, start, isEntry: false);
 
                     // 在新帧上标记「返回后需要把接收者留在栈上」。
                     Top.Pc = 0;
@@ -314,6 +340,7 @@ public sealed partial class VirtualMachine
 
             case OpCode.NewExc:
                 PushRef(CreateException((RuntimeExceptionKind)instruction.Operand));
+                MaybeCollect();
                 return;
 
             case OpCode.CheckNotNull:
@@ -323,7 +350,8 @@ public sealed partial class VirtualMachine
             case OpCode.Throw:
                 {
                     var exception = PopRef();
-                    ThrowException(exception);
+                    CheckNonNull(exception);
+                    ThrowException(exception, _lastInstructionSourceLine);
                     return;
                 }
 
@@ -339,7 +367,7 @@ public sealed partial class VirtualMachine
 
             case OpCode.Catch:
                 // catch 入口：异常对象已在栈顶（由 ThrowException 压入），保存到局部槽位。
-                SetLocal(instruction.Operand, PopSlot());
+                _stack[frame.SlotBase + instruction.Operand] = PopSlot();
                 return;
 
             // ---------------------------------------------------------------- 整数运算 ----------------------------------------------------------------
@@ -618,7 +646,7 @@ public sealed partial class VirtualMachine
                 {
                     var right = PopRef();
                     var left = PopRef();
-                    PushBool(left == right);
+                    PushBool(ReferencesEqual(left, right));
                     return;
                 }
 
@@ -626,7 +654,7 @@ public sealed partial class VirtualMachine
                 {
                     var right = PopRef();
                     var left = PopRef();
-                    PushBool(left != right);
+                    PushBool(!ReferencesEqual(left, right));
                     return;
                 }
 
@@ -637,6 +665,10 @@ public sealed partial class VirtualMachine
             // ---------------------------------------------------------------- 控制流 ----------------------------------------------------------------
             case OpCode.Br:
                 frame.Pc += instruction.Operand;
+                return;
+
+            case OpCode.Leave:
+                LeaveProtectedRegion(frame, frame.Pc + instruction.Operand);
                 return;
 
             case OpCode.BrFalse:
@@ -676,15 +708,12 @@ public sealed partial class VirtualMachine
 
             // ---------------------------------------------------------------- 调用 ----------------------------------------------------------------
             case OpCode.Call:
-                CallMethod(_image.Methods[instruction.Operand], isVirtual: false, virtualSlot: -1);
-                return;
-
             case OpCode.CallVirt:
-                CallMethod(_image.Methods[instruction.Operand], isVirtual: true, virtualSlot: -1);
+                CallMethod(_image.Methods[instruction.Operand]);
                 return;
 
             case OpCode.CallSlot:
-                CallMethod(null, isVirtual: true, virtualSlot: instruction.Operand);
+                CallVirtualMethod(instruction.Operand);
                 return;
 
             // ---------------------------------------------------------------- 类型 ----------------------------------------------------------------
@@ -710,6 +739,7 @@ public sealed partial class VirtualMachine
                 }
 
             case OpCode.EndFinally:
+                EndFinally(frame);
                 return;
 
             // ---------------------------------------------------------------- 平台 ----------------------------------------------------------------
@@ -731,6 +761,7 @@ public sealed partial class VirtualMachine
 
             case OpCode.StringFormat:
                 StringFormat(instruction.Operand);
+                MaybeCollect();
                 return;
 
             default:
@@ -746,6 +777,28 @@ public sealed partial class VirtualMachine
         {
             throw new VmRuntimeException(RuntimeExceptionKind.NullReference, DefaultMessage(RuntimeExceptionKind.NullReference));
         }
+    }
+
+    /// <summary>
+    /// 引用相等：字符串按内容比较（符合 C# 与直觉，也让 string switch 可用），
+    /// 其余引用按句柄比较。null 仅与 null 相等。
+    /// </summary>
+    private bool ReferencesEqual(ObjectRef left, ObjectRef right)
+    {
+        if (left == right)
+        {
+            return true;
+        }
+
+        if (left.IsNull || right.IsNull)
+        {
+            return false;
+        }
+
+        var leftIsString = _memory.Heap.HasFlag(left, HeapLayout.FlagString);
+        var rightIsString = _memory.Heap.HasFlag(right, HeapLayout.FlagString);
+        return leftIsString && rightIsString &&
+               string.Equals(_memory.GetString(left), _memory.GetString(right), StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -924,31 +977,29 @@ public sealed partial class VirtualMachine
     ///  - 实例方法：接收者在实参之下，即 [receiver, arg1..argN]（NewObj 会把新对象放在实参之下）；
     ///  - 构造函数（.ctor）：调用方只压入实参，接收者是即将分配的新对象；NewObj 负责分配并调用它。
     /// </summary>
-    private void CallMethod(ExecutableMethod? target, bool isVirtual, int virtualSlot)
+    private void CallVirtualMethod(int operand)
     {
-        if (virtualSlot >= 0)
+        var virtualSlot = operand & 0xFFFF;
+        var argumentSlots = (int)((uint)operand >> 16);
+        var receiver = new ObjectRef(_stack[_sp - 1 - argumentSlots]);
+        CheckNonNull(receiver);
+        var actualType = TypeAt(ObjectTypeIndexOf(receiver));
+        if (virtualSlot >= actualType.VirtualTable.Length)
         {
-            var receiver = PeekRef();
-            CheckNonNull(receiver);
-            var actualType = TypeAt(ObjectTypeIndexOf(receiver));
-            if (virtualSlot >= actualType.VirtualTable.Length)
-            {
-                throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "虚方法槽 " + virtualSlot + " 在类型 '" + actualType.Name + "' 上不存在。");
-            }
-
-            var methodIndex = actualType.VirtualTable[virtualSlot];
-            if (methodIndex < 0)
-            {
-                throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "虚方法槽 " + virtualSlot + " 在类型 '" + actualType.Name + "' 上未绑定实现。");
-            }
-
-            target = _image.Methods[methodIndex];        }
-
-        if (target is null)
-        {
-            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "调用目标为空。");
+            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "虚方法槽 " + virtualSlot + " 在类型 '" + actualType.Name + "' 上不存在。");
         }
 
+        var methodIndex = actualType.VirtualTable[virtualSlot];
+        if (methodIndex < 0)
+        {
+            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "虚方法槽 " + virtualSlot + " 在类型 '" + actualType.Name + "' 上未绑定实现。");
+        }
+
+        CallMethod(_image.Methods[methodIndex]);
+    }
+
+    private void CallMethod(ExecutableMethod target)
+    {
         // 内建方法（string 的 Length / Substring / ToUpper 等）由宿主直接实现。
         if (target.Intrinsic != MiniCLR.Core.Semantics.IntrinsicKind.None)
         {
@@ -1065,12 +1116,14 @@ public sealed partial class VirtualMachine
                 break;
 
             case MiniCLR.Core.Semantics.IntrinsicKind.StringSubstring1:
+                CheckSubstringRange(text!, arg0Int, 0);
                 result = _memory.NewString(text!.Substring(arg0Int));
                 resultIsReference = true;
                 resultSlots = 1;
                 break;
 
             case MiniCLR.Core.Semantics.IntrinsicKind.StringSubstring2:
+                CheckSubstringRange(text!, arg0Int, arg1Int);
                 result = _memory.NewString(text!.Substring(arg0Int, arg1Int));
                 resultIsReference = true;
                 resultSlots = 1;
@@ -1095,37 +1148,44 @@ public sealed partial class VirtualMachine
                 break;
 
             case MiniCLR.Core.Semantics.IntrinsicKind.StringIndexOf:
-                result = text!.IndexOf(_memory.GetString(arg0Ref), StringComparison.Ordinal);
+                result = text!.IndexOf(GetRequiredString(arg0Ref), StringComparison.Ordinal);
                 resultSlots = 1;
                 break;
 
             case MiniCLR.Core.Semantics.IntrinsicKind.StringContains:
-                result = text!.Contains(_memory.GetString(arg0Ref), StringComparison.Ordinal);
+                result = text!.Contains(GetRequiredString(arg0Ref), StringComparison.Ordinal);
                 resultSlots = 1;
                 break;
 
             case MiniCLR.Core.Semantics.IntrinsicKind.StringStartsWith:
-                result = text!.StartsWith(_memory.GetString(arg0Ref), StringComparison.Ordinal);
+                result = text!.StartsWith(GetRequiredString(arg0Ref), StringComparison.Ordinal);
                 resultSlots = 1;
                 break;
 
             case MiniCLR.Core.Semantics.IntrinsicKind.StringEndsWith:
-                result = text!.EndsWith(_memory.GetString(arg0Ref), StringComparison.Ordinal);
+                result = text!.EndsWith(GetRequiredString(arg0Ref), StringComparison.Ordinal);
                 resultSlots = 1;
                 break;
 
             case MiniCLR.Core.Semantics.IntrinsicKind.StringReplace:
-                result = _memory.NewString(text!.Replace(_memory.GetString(arg0Ref), _memory.GetString(arg1Ref), StringComparison.Ordinal));
-                resultIsReference = true;
-                resultSlots = 1;
-                break;
+                {
+                    var oldText = GetRequiredString(arg0Ref);
+                    var newText = GetRequiredString(arg1Ref);
+                    if (oldText.Length == 0)
+                    {
+                        throw new VmRuntimeException(RuntimeExceptionKind.User, "Replace 的查找文本不能为空字符串。");
+                    }
+
+                    result = _memory.NewString(text!.Replace(oldText, newText, StringComparison.Ordinal));
+                    resultIsReference = true;
+                    resultSlots = 1;
+                    break;
+                }
 
             case MiniCLR.Core.Semantics.IntrinsicKind.StringSplit:
                 {
                     var parts = text!.Split((char)(ushort)arg0Int);
-                    var arrayType = TypeAt(_image.StringTypeIndex >= 0 ? _image.StringTypeIndex : _image.ObjectTypeIndex);
-                    _ = arrayType;
-                    var arrayRef = _memory.NewArray(TypeIndexOfString(), parts.Length, 1);
+                    var arrayRef = _memory.NewArray(_image.StringArrayTypeIndex, parts.Length, 1);
                     for (var i = 0; i < parts.Length; i++)
                     {
                         var element = _memory.NewString(parts[i]);
@@ -1149,6 +1209,7 @@ public sealed partial class VirtualMachine
             if (resultIsReference && result is ObjectRef reference)
             {
                 PushRef(reference);
+                MaybeCollect();
             }
             else if (result is int intResult)
             {
@@ -1167,6 +1228,21 @@ public sealed partial class VirtualMachine
                 PushRef(ObjectRef.Null);
             }
         }
+    }
+
+    private static void CheckSubstringRange(string text, int start, int length)
+    {
+        if ((uint)start > (uint)text.Length || (uint)length > (uint)(text.Length - start))
+        {
+            throw new VmRuntimeException(RuntimeExceptionKind.IndexOutOfRange,
+                "Substring 的起点或长度超出字符串范围（长度 " + text.Length + "）。");
+        }
+    }
+
+    private string GetRequiredString(ObjectRef reference)
+    {
+        CheckNonNull(reference);
+        return _memory.GetString(reference);
     }
 
     /// <summary>对象在字符串转换时的显示名（类型名，null 为 "null"）。</summary>
@@ -1190,18 +1266,7 @@ public sealed partial class VirtualMachine
         var typeIndex = _memory.Heap.GetTypeIndex(reference);
         return typeIndex >= 0 && typeIndex < _image.Types.Count ? _image.Types[typeIndex].Name : "object";
     }
-    /// <summary>string 元素数组的类型索引（用于 string.Split）。</summary>
-    private int TypeIndexOfString()
-    {
-        if (_image.StringTypeIndex < 0)
-        {
-            return _image.ObjectTypeIndex;
-        }
 
-        // 查找以 string 为元素类型的数组；不存在时以 string 类型代替（数组布局由元素槽数决定）。
-        return _image.StringTypeIndex;
-    }
-    /// <summary>按已确定的栈布局进入方法帧。</summary>
     /// <summary>按调用方约定进入方法帧（接收者在实参之下）。</summary>
     private void ExecuteCall(ExecutableMethod target)
     {
@@ -1222,17 +1287,31 @@ public sealed partial class VirtualMachine
 
     // ================================================================== 异常处理 ==================================================================
 
-    /// <summary>
-    /// 抛出异常：从当前帧开始向外查找 catch 处理块；没有处理块时清理调用栈并抛出 <see cref="UncaughtExceptionSignal"/>。
-    /// </summary>
-    private void ThrowException(ObjectRef exception)
+    private readonly record struct FinallyContinuation(
+        Frame Frame, ExceptionClause Handler, int? Target, ObjectRef Exception, int ExceptionSourceLine);
+
+    private Stack<FinallyContinuation>? _pendingFinally;
+
+    private void LeaveProtectedRegion(Frame frame, int target)
+    {
+        var handler = FindHandler(frame, target);
+        if (handler is null)
+        {
+            frame.Pc = target;
+            return;
+        }
+
+        EnterFinally(new FinallyContinuation(frame, handler, target, ObjectRef.Null, 0));
+    }
+
+    private void ThrowException(ObjectRef exception, int sourceLine)
     {
         while (_callStack.Count > 0)
         {
             var frame = Top;
-            var offset = frame.Pc - 1;
-            var handler = FindCatchHandler(frame.Method, offset);
-            if (handler is not null)
+            var handler = FindHandler(frame, target: null);
+            DiscardExitedFinallyHandlers(frame, handler?.HandlerOffset ?? -1);
+            if (handler is { Kind: ExceptionClauseKind.Catch })
             {
                 _sp = frame.LocalsBase + frame.Method.LocalSlotCount;
                 frame.Pc = handler.HandlerOffset;
@@ -1240,24 +1319,83 @@ public sealed partial class VirtualMachine
                 return;
             }
 
+            if (handler is not null)
+            {
+                EnterFinally(new FinallyContinuation(frame, handler, null, exception, sourceLine));
+                return;
+            }
+
             _callStack.Pop();
+            _framesProducingObject.Remove(frame);
             _sp = frame.StackBase;
         }
 
+        _lastInstructionSourceLine = sourceLine;
         throw new UncaughtExceptionSignal(GetExceptionMessage(exception));
     }
 
-    private static ExceptionClause? FindCatchHandler(ExecutableMethod method, int offset)
+    private void EnterFinally(FinallyContinuation continuation)
     {
-        foreach (var clause in method.ExceptionClauses)
+        (_pendingFinally ??= new Stack<FinallyContinuation>()).Push(continuation);
+        var frame = continuation.Frame;
+        _sp = frame.LocalsBase + frame.Method.LocalSlotCount;
+        frame.Pc = continuation.Handler.HandlerOffset;
+    }
+
+    private void EndFinally(Frame frame)
+    {
+        if (_pendingFinally is null || !_pendingFinally.TryPeek(out var continuation) ||
+            !ReferenceEquals(continuation.Frame, frame) || continuation.Handler.HandlerEnd != frame.Pc)
         {
-            if (clause.Kind == ExceptionClauseKind.Catch && offset >= clause.Start && offset < clause.End)
+            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "EndFinally 没有对应的活动处理块。");
+        }
+
+        _pendingFinally.Pop();
+        // EndFinally 位于当前保护区间之外，仍位于任何外层保护区间内。
+        if (continuation.Target is int target)
+        {
+            LeaveProtectedRegion(frame, target);
+        }
+        else
+        {
+            ThrowException(continuation.Exception, continuation.ExceptionSourceLine);
+        }
+    }
+
+    private void DiscardExitedFinallyHandlers(Frame frame, int destination)
+    {
+        // finally 内部捕获的异常不影响其原有续点；传出该块时，新异常接管控制流。
+        while (_pendingFinally is not null && _pendingFinally.TryPeek(out var pending) &&
+               ReferenceEquals(pending.Frame, frame) &&
+               (destination < pending.Handler.HandlerOffset || destination >= pending.Handler.HandlerEnd))
+        {
+            _pendingFinally.Pop();
+        }
+    }
+
+    private static ExceptionClause? FindHandler(Frame frame, int? target)
+    {
+        var offset = frame.Pc - 1;
+        ExceptionClause? innermost = null;
+        foreach (var clause in frame.Method.ExceptionClauses)
+        {
+            if (offset < clause.Start || offset >= clause.End ||
+                (target is int destination && (clause.Kind != ExceptionClauseKind.Finally ||
+                    (destination >= clause.Start && destination < clause.End))))
             {
-                return clause;
+                continue;
+            }
+
+            // 保护区间相同的 catch 先处理异常，finally 在退出 catch 时运行。
+            if (innermost is null || clause.Start > innermost.Start ||
+                (clause.Start == innermost.Start && (clause.End < innermost.End ||
+                    (clause.End == innermost.End && clause.Kind == ExceptionClauseKind.Catch))))
+            {
+                innermost = clause;
             }
         }
 
-        return null;
+        return innermost;
     }
 
     // ================================================================== 平台操作 ==================================================================

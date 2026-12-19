@@ -176,24 +176,32 @@ internal sealed partial class CodeGenerator
         private readonly List<Instruction> _instructions = new();
         private readonly Stack<LoopState> _loops = new();
         private readonly List<ExceptionClause> _clauses = new();
+        private readonly List<int> _returnPatches = new();
         private int _stackDepth;
         private int _maxStack;
         private int _line;
         private int _tempSlotStart;
+        private int _protectedFinallyDepth;
+        private int _furthestBranchTarget = -1;
+        private int _returnSlot = -1;
 
         public MethodEmitter(CodeGenerator owner, MethodSymbol method, SemanticAnalyzer.BoundMethod bound)
         {
             _owner = owner;
             _method = method;
             _bound = bound;
-            _tempSlotStart = bound.LocalSlotCount;
+            // 槽位是「绝对编号」：this(0) → 参数 → 局部变量 → 临时。
+            // LocalSlotCount 只含局部变量数量，临时槽必须从局部变量之后的绝对槽开始，
+            // 否则会与隐含参数后的局部变量（如 foreach 的下标槽）重叠。
+            var argumentSlots = (method.IsStatic ? 0 : 1) + method.Parameters.Sum(p => p.Type.SlotCount);
+            _tempSlotStart = argumentSlots + bound.LocalSlotCount;
         }
 
         private int CurrentOffset => _instructions.Count;
 
-        private sealed class LoopState
+        private sealed class LoopState(int protectedFinallyDepth)
         {
-            public int ContinueTarget { get; set; } = -1;
+            public int ProtectedFinallyDepth { get; } = protectedFinallyDepth;
 
             public List<int> BreakPatches { get; } = new();
 
@@ -204,23 +212,29 @@ internal sealed partial class CodeGenerator
         {
             EmitBlock(_bound.Body);
 
-            // 任何方法都必须以一条终止指令结束；空方法体补 Ret（返回类型非 void 时补 LdcNull + RetVal）。
-            // 注意：Br 只是跳转，不是终止指令——控制流可能落到方法末尾。
-            var last = _instructions.Count > 0 ? _instructions[^1].OpCode : (OpCode?)null;
-            var terminates = last is OpCode.Ret or OpCode.RetVal or OpCode.Throw or OpCode.ThrowRuntime;
-            if (!terminates)
+            if (_returnPatches.Count > 0)
             {
-                if (!_method.ReturnType.IsVoid)
+                foreach (var branch in _returnPatches)
                 {
-                    Emit(OpCode.LdcNull);
-                    Push(1);
+                    Patch(branch, CurrentOffset);
+                }
+
+                if (_returnSlot >= 0)
+                {
+                    var slots = _method.ReturnType.SlotCount;
+                    Emit(OpCode.LdLoc, PackSlotWidth(_returnSlot, slots));
+                    Push(slots);
                     Emit(OpCode.RetVal);
-                    Pop(1);
+                    Pop(slots);
                 }
                 else
                 {
                     Emit(OpCode.Ret);
                 }
+            }
+            else
+            {
+                EnsureTerminator();
             }
 
             return new MethodBody
@@ -230,11 +244,33 @@ internal sealed partial class CodeGenerator
                 Parameters = _method.Parameters,
                 IsStatic = _method.IsStatic,
                 Instructions = _instructions,
-                LocalSlotCount = _tempSlotStart,
+                // VM 在参数区之后压入的槽数 = 局部变量 + 临时槽（相对 LocalsBase）。
+                LocalSlotCount = _tempSlotStart - ((_method.IsStatic ? 0 : 1) + _method.Parameters.Sum(p => p.Type.SlotCount)),
                 MaxStack = _maxStack + 2,
                 ExceptionClauses = _clauses,
                 SlotNames = _bound.SlotNames,
             };
+        }
+
+        private void EnsureTerminator()
+        {
+            // 控制流可能跳到方法体最后一条语句之后，例如 if (condition) return;。
+            var end = CurrentOffset;
+            var last = end > 0 ? _instructions[^1].OpCode : (OpCode?)null;
+            if (_furthestBranchTarget != end && last is OpCode.Ret or OpCode.RetVal or OpCode.Throw or OpCode.ThrowRuntime)
+            {
+                return;
+            }
+
+            if (_method.ReturnType.IsVoid)
+            {
+                Emit(OpCode.Ret);
+                return;
+            }
+
+            EmitDefaultValue(_method.ReturnType);
+            Emit(OpCode.RetVal);
+            Pop(_method.ReturnType.SlotCount);
         }
 
         // ---------------------------------------------------------------- 指令与栈深度 ----------------------------------------------------------------
@@ -270,6 +306,7 @@ internal sealed partial class CodeGenerator
         {
             var instruction = _instructions[instructionIndex];
             _instructions[instructionIndex] = instruction with { Operand = target - (instructionIndex + 1) };
+            _furthestBranchTarget = Math.Max(_furthestBranchTarget, target);
         }
 
         private int AllocateTemp(int slots)
@@ -337,19 +374,11 @@ internal sealed partial class CodeGenerator
                     return;
 
                 case BoundBreakStatement:
-                    if (_loops.Count > 0)
-                    {
-                        _loops.Peek().BreakPatches.Add(EmitBranch(OpCode.Br));
-                    }
-
+                    EmitLoopExit(isBreak: true);
                     return;
 
                 case BoundContinueStatement:
-                    if (_loops.Count > 0)
-                    {
-                        _loops.Peek().ContinuePatches.Add(EmitBranch(OpCode.Br));
-                    }
-
+                    EmitLoopExit(isBreak: false);
                     return;
 
                 case BoundThrowStatement throwStatement:
@@ -399,15 +428,47 @@ internal sealed partial class CodeGenerator
 
         private void EmitReturn(BoundReturnStatement statement)
         {
-            if (statement.Expression is null)
+            if (statement.Expression is { } expression)
+            {
+                EmitExpression(expression);
+                var slots = expression.Type.SlotCount;
+                if (_protectedFinallyDepth > 0)
+                {
+                    if (_returnSlot < 0)
+                    {
+                        _returnSlot = AllocateTemp(slots);
+                    }
+
+                    Emit(OpCode.StLoc, PackSlotWidth(_returnSlot, slots));
+                }
+                else
+                {
+                    Emit(OpCode.RetVal);
+                }
+
+                Pop(slots);
+            }
+            else if (_protectedFinallyDepth == 0)
             {
                 Emit(OpCode.Ret);
+            }
+
+            if (_protectedFinallyDepth > 0)
+            {
+                _returnPatches.Add(EmitBranch(OpCode.Leave));
+            }
+        }
+
+        private void EmitLoopExit(bool isBreak)
+        {
+            if (!_loops.TryPeek(out var loop))
+            {
                 return;
             }
 
-            EmitExpression(statement.Expression);
-            Emit(OpCode.RetVal);
-            Pop(statement.Expression.Type.SlotCount);
+            var patches = isBreak ? loop.BreakPatches : loop.ContinuePatches;
+            var branch = _protectedFinallyDepth > loop.ProtectedFinallyDepth ? OpCode.Leave : OpCode.Br;
+            patches.Add(EmitBranch(branch));
         }
 
         private void EmitIf(BoundIfStatement statement)
@@ -435,7 +496,7 @@ internal sealed partial class CodeGenerator
             EmitExpression(statement.Condition);
             var exitBranch = EmitBranch(OpCode.BrFalse);
 
-            var loop = new LoopState { ContinueTarget = conditionTarget };
+            var loop = new LoopState(_protectedFinallyDepth);
             _loops.Push(loop);
             EmitStatement(statement.Body);
             _loops.Pop();
@@ -444,9 +505,14 @@ internal sealed partial class CodeGenerator
 
             var exitTarget = CurrentOffset;
             Patch(exitBranch, exitTarget);
-            foreach (var index in loop.BreakPatches.Concat(loop.ContinuePatches))
+            foreach (var index in loop.BreakPatches)
             {
                 Patch(index, exitTarget);
+            }
+
+            foreach (var index in loop.ContinuePatches)
+            {
+                Patch(index, conditionTarget);
             }
         }
 
@@ -465,7 +531,7 @@ internal sealed partial class CodeGenerator
                 exitBranch = EmitBranch(OpCode.BrFalse);
             }
 
-            var loop = new LoopState();
+            var loop = new LoopState(_protectedFinallyDepth);
             _loops.Push(loop);
             EmitStatement(statement.Body);
             _loops.Pop();
@@ -531,7 +597,7 @@ internal sealed partial class CodeGenerator
             Emit(OpCode.StLoc, PackSlotWidth(statement.Variable.Slot, statement.Variable.Type.SlotCount));
             Pop(statement.Variable.Type.SlotCount);
 
-            var loop = new LoopState();
+            var loop = new LoopState(_protectedFinallyDepth);
             _loops.Push(loop);
             EmitStatement(statement.Body);
             _loops.Pop();
@@ -562,42 +628,64 @@ internal sealed partial class CodeGenerator
             }
         }
 
-        /// <summary>try / catch / finally 的展开（见方法注释）。</summary>
+        /// <summary>catch 保护 try，finally 保护 try 和 catch，处理块只发射一次。</summary>
         private void EmitTry(BoundTryStatement statement)
         {
+            var hasFinally = statement.FinallyBlock is not null;
+            if (hasFinally)
+            {
+                _protectedFinallyDepth++;
+            }
+
             var tryStart = CurrentOffset;
             EmitBlock(statement.TryBlock);
+            var exitOp = hasFinally ? OpCode.Leave : OpCode.Br;
+            var leaveTry = EmitBranch(exitOp);
             var tryEnd = CurrentOffset;
-
-            if (statement.FinallyBlock is not null)
+            var leaveCatch = -1;
+            if (statement.CatchBlock is { } catchBlock)
             {
-                EmitBlock(statement.FinallyBlock);
+                var catchStart = CurrentOffset;
+                var catchSlot = statement.CatchVariable?.Slot ?? AllocateTemp(1);
+                Emit(OpCode.Catch, catchSlot);
+                EmitBlock(catchBlock);
+                if (hasFinally)
+                {
+                    leaveCatch = EmitBranch(OpCode.Leave);
+                }
+
+                _clauses.Add(new ExceptionClause
+                {
+                    Kind = ExceptionClauseKind.Catch,
+                    Start = tryStart,
+                    End = tryEnd,
+                    HandlerOffset = catchStart,
+                    HandlerEnd = CurrentOffset,
+                });
             }
 
-            if (statement.CatchBlock is null)
+            if (statement.FinallyBlock is { } finallyBlock)
             {
-                return;
+                _protectedFinallyDepth--;
+                var finallyStart = CurrentOffset;
+                EmitBlock(finallyBlock);
+                Emit(OpCode.EndFinally);
+
+                _clauses.Add(new ExceptionClause
+                {
+                    Kind = ExceptionClauseKind.Finally,
+                    Start = tryStart,
+                    End = finallyStart,
+                    HandlerOffset = finallyStart,
+                    HandlerEnd = CurrentOffset,
+                });
             }
 
-            var skipCatch = EmitBranch(OpCode.Br);
-            var catchStart = CurrentOffset;
-            var catchSlot = statement.CatchVariable?.Slot ?? AllocateTemp(1);
-            Emit(OpCode.Catch, catchSlot);
-            EmitBlock(statement.CatchBlock);
-            if (statement.FinallyBlock is not null)
+            Patch(leaveTry, CurrentOffset);
+            if (leaveCatch >= 0)
             {
-                EmitBlock(statement.FinallyBlock);
+                Patch(leaveCatch, CurrentOffset);
             }
-
-            _clauses.Add(new ExceptionClause
-            {
-                Kind = ExceptionClauseKind.Catch,
-                Start = tryStart,
-                End = tryEnd,
-                HandlerOffset = catchStart,
-            });
-
-            Patch(skipCatch, CurrentOffset);
         }
 
         private void EmitPrint(BoundPrintExpression print)
@@ -718,10 +806,29 @@ internal sealed partial class CodeGenerator
 
                 case BoundNewArrayExpression newArray:
                     EmitExpression(newArray.Length);
-                    // 操作数 = 元素槽数（float 为 2），运行时据此分配数据槽。
-                    Emit(OpCode.NewArr, newArray.Type.ElementType?.SlotCount ?? 1);
+                    // 操作数：低 8 位 = 元素槽数（float 为 2），高位 = 数组类型索引。
+                    // 类型索引让运行时把数组类型写进对象头，GC 才能精确扫描引用元素。
+                    var elementSlots = Math.Max(1, newArray.Type.ElementType?.SlotCount ?? 1);
+                    var arrayTypeIndex = _owner.TypeIndex(newArray.Type);
+                    Emit(OpCode.NewArr, (elementSlots & 0xFF) | (arrayTypeIndex << 8));
                     Pop(1);
                     Push(1);
+
+                    // params 打包：栈上已有数组引用，逐个填入初始化元素后仍保留数组引用。
+                    if (newArray.Initializers is { Count: > 0 } initializers)
+                    {
+                        for (var i = 0; i < initializers.Count; i++)
+                        {
+                            Emit(OpCode.Dup, 1);
+                            Push(1);
+                            Emit(OpCode.LdcI4, i);
+                            Push(1);
+                            EmitExpression(initializers[i]);
+                            Emit(OpCode.StElem, elementSlots);
+                            Pop(2 + initializers[i].Type.SlotCount);
+                        }
+                    }
+
                     return;
 
                 case BoundConversionExpression conversion:
@@ -1027,7 +1134,13 @@ internal sealed partial class CodeGenerator
             }
             else if (call.IsVirtualCall && call.Method.VirtualSlot >= 0)
             {
-                Emit(OpCode.CallSlot, call.Method.VirtualSlot);
+                var argumentSlots = operandSlots - 1;
+                if (call.Method.VirtualSlot > ushort.MaxValue || argumentSlots > ushort.MaxValue)
+                {
+                    _owner.Error(DiagnosticCodes.InvalidBytecode, "虚方法槽或参数槽数超出字节码范围。", call.Span);
+                }
+
+                Emit(OpCode.CallSlot, call.Method.VirtualSlot | (argumentSlots << 16));
             }
             else
             {

@@ -27,7 +27,7 @@ internal static class RunnerEntry
             Console.WriteLine("  过滤器    : 名称包含 \"" + options.Filter + "\"（不区分大小写）");
         }
 
-        var results = new TestRunResultCollector(options.Filter, Console.Out);
+        var results = new TestRunResultCollector(Console.Out);
         var diagnostics = new HostDiagnostics();
 
         Console.WriteLine();
@@ -50,7 +50,7 @@ internal static class RunnerEntry
 
         try
         {
-            NUnitRunner.Run(assemblyPath, results, diagnostics);
+            NUnitRunner.Run(assemblyPath, options.Filter, results, diagnostics);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -98,11 +98,17 @@ internal static class RunnerEntry
         var skipped = 0;
         var failed = 0;
         var other = 0;
+        var suiteFailures = 0;
         var problemReports = new List<CollectedTestResult>();
 
         foreach (var result in all)
         {
-            if (result.IsPassed)
+            if (result.IsSuite)
+            {
+                suiteFailures++;
+                problemReports.Add(result);
+            }
+            else if (result.IsPassed)
             {
                 passed++;
             }
@@ -115,7 +121,7 @@ internal static class RunnerEntry
                 if (result.Status == "Failed") failed++;
                 else other++;
 
-                problemReports.Add(result);
+                if (!result.FailedInParent) problemReports.Add(result);
             }
         }
 
@@ -134,27 +140,37 @@ internal static class RunnerEntry
 
         if (options.Diagnose)
         {
+            foreach (var result in all)
+            {
+                if (result.IsPassed && result.StandardOutput is { } output)
+                {
+                    Console.WriteLine($"  {result.Name} 的标准输出");
+                    WriteIndented(output.TrimEnd('\n', '\r'));
+                }
+            }
+
             foreach (var line in diagnostics.Snapshot()) Console.Error.WriteLine(line);
         }
 
-        var total = all.Count;
+        var total = all.Count - suiteFailures;
         Console.WriteLine($"Passed: {passed}, Failed: {failed}, Skipped: {skipped}, Total: {total}");
+        if (suiteFailures > 0) Console.WriteLine($"测试套件异常: {suiteFailures}");
         Console.WriteLine($"耗时: {stopwatch.Elapsed.TotalSeconds:0.00}s");
 
-        if (total == 0)
+        if (total == 0 && suiteFailures == 0)
         {
             Console.WriteLine("运行状态: 没有测试被执行（检查 --filter、测试程序集是否包含 [Test]）。");
             return ExitCodes.TestFailures;
         }
 
-        if (failed > 0 || other > 0) return ExitCodes.TestFailures;
+        if (failed > 0 || other > 0 || suiteFailures > 0) return ExitCodes.TestFailures;
 
         return ExitCodes.Ok;
     }
 
     private static void PrintFailure(int index, CollectedTestResult failure)
     {
-        Console.WriteLine($"{index}) {failure.Name}");
+        Console.WriteLine($"{index}) {failure.Name}{(failure.IsSuite ? "（套件）" : "")}");
 
         if (failure.Status != "Failed")
         {

@@ -1,4 +1,6 @@
+using System.Globalization;
 using MiniCLR.Debugger;
+using MiniCLR.Runtime;
 using MiniCLR.Vm;
 
 namespace MiniCLR.Tests;
@@ -27,13 +29,13 @@ public class DebuggerTests
         print(calc.total);
         """;
 
-    private static (DebugSession Session, VirtualMachine Vm) CreateSession(string source = Source)
+    private static (DebugSession Session, VirtualMachine Vm) CreateSession(string source = Source, StringWriter? output = null)
     {
         var program = TestHost.Compile(source);
         var image = ImageBuilder.Build(program);
         var vm = new VirtualMachine(image, new VirtualMachineOptions
         {
-            Output = new StringWriter(),
+            Output = output ?? new StringWriter(),
             MaxInstructions = 5_000_000,
         });
 
@@ -72,33 +74,100 @@ public class DebuggerTests
     [Test]
     public void StepInAdvancesByOneInstruction()
     {
-        var (session, vm) = CreateSession();
+        using var output = new StringWriter();
+        var (session, vm) = CreateSession("int value = 41;\nprint(value + 1);", output);
         session.StepIn();
         vm.Run();
 
         Assert.That(session.IsPaused, Is.True);
         Assert.That(session.Current!.Reason, Is.EqualTo(DebugPauseReason.StepIn));
+        var first = session.Current;
+        session.StepIn();
+        var result = vm.Resume();
 
-        var firstCount = session.Current.InstructionCount;
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(session.Current!.Pc, Is.EqualTo(first.Pc + 1));
+        Assert.That(session.Current.InstructionCount, Is.EqualTo(first.InstructionCount + 1));
+        Assert.That(session.Current.Line, Is.EqualTo(first.Line));
+
         session.StepIn();
         vm.Resume();
-
-        Assert.That(session.Current!.InstructionCount, Is.GreaterThan(firstCount));
+        Assert.That(session.InspectVariables().Single(v => v.Name == "value").Value, Is.EqualTo("41"));
+        Assert.That(session.Continue().Success, Is.True);
+        Assert.That(output.ToString(), Is.EqualTo("42"));
     }
 
     [Test]
     public void StepOverStaysInCurrentFrame()
     {
         var (session, vm) = CreateSession();
-        session.AddBreakpoint("<main>", 17);
+        session.AddBreakpoint("<main>", 14);
+        vm.Run();
+        var depth = session.Current!.CallStack.Count;
+
+        session.StepOver();
+        var result = vm.Resume();
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(session.IsPaused, Is.True);
+        Assert.That(session.Current!.Reason, Is.EqualTo(DebugPauseReason.StepOver));
+        Assert.That(session.Current.Line, Is.EqualTo(15));
+        Assert.That(session.Current.CallStack.Count, Is.EqualTo(depth));
+    }
+
+    [Test]
+    public void StepOutStopsInCaller()
+    {
+        var (session, vm) = CreateSession();
+        session.AddBreakpoint("Calc.Accumulate", 6);
         vm.Run();
         var depth = session.Current!.CallStack.Count;
 
         session.StepOut();
-        vm.Resume();
+        var result = vm.Resume();
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(session.IsPaused, Is.True);
+        Assert.That(session.Current!.Reason, Is.EqualTo(DebugPauseReason.StepOut));
+        Assert.That(session.Current.MethodName, Is.EqualTo("<main>"));
+        Assert.That(session.Current.CallStack.Count, Is.EqualTo(depth - 1));
+    }
+
+    [Test]
+    public void ContinuingLineBreakpointRunsThroughACompletedCall()
+    {
+        using var output = new StringWriter();
+        var (session, vm) = CreateSession("""
+            class Calc { int Value() { return 7; } }
+            Calc calc = new Calc();
+            print(calc.Value());
+            """, output);
+        session.AddBreakpoint("<main>", 3);
+        vm.Run();
 
         Assert.That(session.IsPaused, Is.True);
-        Assert.That(session.Current!.CallStack.Count, Is.LessThanOrEqualTo(depth));
+        Assert.That(session.Continue().Success, Is.True);
+        Assert.That(session.IsPaused, Is.False);
+        Assert.That(output.ToString(), Is.EqualTo("7"));
+    }
+
+    [Test]
+    public void MethodBreakpointStopsOncePerInvocation()
+    {
+        var (session, vm) = CreateSession();
+        session.AddMethodBreakpoint("Calc.Accumulate");
+        var result = vm.Run();
+
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.That(session.IsPaused, Is.True);
+            Assert.That(session.Current!.Pc, Is.Zero);
+            result = session.Continue();
+        }
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(session.IsPaused, Is.False);
+        Assert.That(session.History, Has.Count.EqualTo(3));
     }
 
     [Test]
@@ -125,6 +194,52 @@ public class DebuggerTests
         var i = session.InspectVariables().Single(v => v.Name == "i");
 
         Assert.That(i.Value, Is.EqualTo("3"));
+    }
+
+    [Test]
+    public void CollectingWhilePausedPreservesDisplayedReferencesAndTheirValues()
+    {
+        using var output = new StringWriter();
+        var (session, vm) = CreateSession("""
+            class Texts { static string Saved = "static"; }
+            string discard = "discard";
+            string local = "local";
+            discard = null;
+            print(Texts.Saved);
+            print(local);
+            """, output);
+        session.AddBreakpoint("<main>", 5);
+
+        var paused = vm.Run();
+        Assert.That(paused.Success, Is.True, paused.ErrorMessage);
+        Assert.That(session.IsPaused, Is.True);
+        Assert.That(output.ToString(), Is.Empty);
+
+        var heap = vm.Memory.Heap;
+        var localValue = session.InspectVariables().Single(v => v.Name == "local").Value;
+        var staticValue = session.InspectStatics().Single().Value;
+        var local = new ObjectRef(int.Parse(localValue, CultureInfo.InvariantCulture));
+        var saved = new ObjectRef(int.Parse(staticValue, CultureInfo.InvariantCulture));
+        var before = heap.EnumerateObjects().ToArray();
+        Assert.That(before, Has.Length.EqualTo(3));
+        Assert.That(before[0].Reference, Is.EqualTo(saved));
+        Assert.That(before[2].Reference, Is.EqualTo(local));
+        var discarded = before[1];
+        Assert.That(heap.GetString(discarded.Reference), Is.EqualTo("discard"));
+        var originalHeapSize = heap.HeapSize;
+
+        Assert.That(vm.CollectGarbage(), Is.EqualTo(1));
+        Assert.That(heap.HeapSize, Is.EqualTo(originalHeapSize - discarded.Slots));
+        Assert.That(heap.IsAlive(discarded.Reference), Is.False);
+        Assert.That(session.InspectVariables().Single(v => v.Name == "local").Value, Is.EqualTo(localValue));
+        Assert.That(session.InspectStatics().Single().Value, Is.EqualTo(staticValue));
+        Assert.That(heap.GetString(local), Is.EqualTo("local"));
+        Assert.That(heap.GetString(saved), Is.EqualTo("static"));
+
+        var resumed = session.Continue();
+        Assert.That(resumed.Success, Is.True, resumed.ErrorMessage);
+        Assert.That(session.IsPaused, Is.False);
+        Assert.That(output.ToString(), Is.EqualTo("staticlocal"));
     }
 
     [Test]

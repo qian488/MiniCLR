@@ -19,8 +19,12 @@ namespace MiniCLR.TestRunner;
 /// </summary>
 internal static class NUnitRunner
 {
-    /// <summary>运行所有测试，结果写入 <paramref name="results"/>。</summary>
-    public static void Run(string assemblyPath, TestRunResultCollector results, HostDiagnostics diagnostics)
+    /// <summary>运行选定的测试，结果写入 <paramref name="results"/>。</summary>
+    public static void Run(
+        string assemblyPath,
+        string? filterText,
+        TestRunResultCollector results,
+        HostDiagnostics diagnostics)
     {
         var assemblyDir = Path.GetDirectoryName(assemblyPath)!;
         var loader = new TestAssemblyLoader(assemblyPath, assemblyDir);
@@ -40,17 +44,46 @@ internal static class NUnitRunner
             ["LoadingAssembly"] = assemblyPath,
         };
 
-        runner.Load(testAssembly, loadSettings);
+        var root = runner.Load(testAssembly, loadSettings);
         Console.WriteLine("  发现测试  : " + runner.CountTestCases(TestFilter.Empty) + " 个");
+
+        TestFilter filter = TestFilter.Empty;
+        if (filterText is not null)
+        {
+            // 只匹配用例的全名，避免套件名称意外选中其下的自定义命名用例。
+            var matchingIds = new TNode("or");
+            AddMatchingCases(root, filterText, matchingIds);
+            var selectedCount = matchingIds.ChildNodes.Count;
+            Console.WriteLine("  匹配测试  : " + selectedCount + " 个");
+            if (selectedCount == 0) return;
+            filter = TestFilter.FromXml(matchingIds);
+        }
 
         var listener = new CollectingListener(results, Console.Out);
         var stopwatch = Stopwatch.StartNew();
-        var runResult = runner.Run(listener, TestFilter.Empty);
+        runner.Run(listener, filter);
         stopwatch.Stop();
 
-        listener.TestRunResult = runResult;
         diagnostics.Add("[nunit] run complete in " + stopwatch.ElapsedMilliseconds + " ms");
         Console.WriteLine($"  NUnit 耗时: {stopwatch.Elapsed.TotalSeconds:0.00}s");
+    }
+
+    private static void AddMatchingCases(ITest test, string filterText, TNode matchingIds)
+    {
+        if (!test.IsSuite)
+        {
+            if (test.FullName.Contains(filterText, StringComparison.OrdinalIgnoreCase))
+            {
+                matchingIds.AddElement("id", test.Id);
+            }
+
+            return;
+        }
+
+        foreach (var child in test.Tests)
+        {
+            AddMatchingCases(child, filterText, matchingIds);
+        }
     }
 
     /// <summary>用独立的 <see cref="AssemblyLoadContext"/> 加载测试程序集及其依赖。</summary>
@@ -118,22 +151,18 @@ internal static class NUnitRunner
 internal sealed class CollectingListener(TestRunResultCollector results, TextWriter output)
     : ITestListener
 {
-    public ITestResult? TestRunResult { get; set; }
-
     public void TestStarted(ITest test)
     {
     }
 
     public void TestFinished(ITestResult result)
     {
-        // 只关心离散的测试用例；套件/容器的聚合结果不计入。
-        if (result.Test.IsSuite) return;
-
-        var name = string.IsNullOrWhiteSpace(result.Test?.FullName)
-            ? result.Test?.Name ?? "<unknown test>"
-            : result.Test.FullName!;
-
-        if (!results.MatchesFilter(name)) return;
+        var state = result.ResultState;
+        if (result.Test.IsSuite && (state.Status is TestStatus.Passed or TestStatus.Skipped ||
+                                    state.Site is FailureSite.Parent or FailureSite.Child))
+        {
+            return;
+        }
 
         results.Record(result);
     }

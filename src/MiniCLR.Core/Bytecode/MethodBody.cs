@@ -69,7 +69,7 @@ public enum ExceptionClauseKind
     /// <summary>catch：异常会跳转到 HandlerOffset。</summary>
     Catch,
 
-    /// <summary>finally：正常退出 try 时跳转到 HandlerOffset。</summary>
+    /// <summary>finally：离开受保护区间时跳转到 HandlerOffset。</summary>
     Finally,
 }
 
@@ -87,6 +87,9 @@ public sealed class ExceptionClause
 
     /// <summary>处理块起点。</summary>
     public required int HandlerOffset { get; init; }
+
+    /// <summary>处理块终点（不含）。</summary>
+    public int HandlerEnd { get; init; }
 
     /// <summary>catch 块结束时保存挂起异常到该局部槽位；finally 为 -1。</summary>
     public int PendingExceptionSlot { get; init; } = -1;

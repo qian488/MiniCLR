@@ -247,9 +247,13 @@ catch (exception e)
 }
 finally
 {
-    // 无论是否发生异常都会执行
+    // 离开 try/catch 时执行清理
 }
 ```
+
+正常离开 `try/catch`、执行 `return`、通过 `break` 或 `continue` 跳出保护区，以及异常向外传播时，都会执行 `finally`。
+退出多层保护区时，清理块从内向外执行。返回表达式先求值，再执行清理。如果 `finally` 抛出的异常继续向外传播，
+它会取代原先挂起的退出操作。编译器会拒绝用 `return`、`break` 或 `continue` 跳出 `finally` 本身。
 
 运行时可抛出的内建异常：`NullReferenceException`、`IndexOutOfRangeException`、
 `DivideByZeroException`、`StackOverflowException`、`InvalidCastException`、`AssertionException`。

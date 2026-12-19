@@ -8,15 +8,12 @@ public interface IGcRoots
 }
 
 /// <summary>
-/// 标记-清除（Mark-Sweep）垃圾回收器。
+/// 标记-压缩（Mark-Compact）垃圾回收器。
 ///
 /// 标记阶段：从根出发深度优先遍历所有可达对象，在对象头同步块中置位 <see cref="HeapLayout.FlagMarked"/>；
-/// 清除阶段：线性扫描堆上的对象表，回收未标记对象（槽位清零），删除死对象并收缩堆顶。
+/// 压缩阶段：线性扫描对象表，释放死对象，移动存活对象并更新句柄映射。
 ///
-/// 已知性能问题（与经典 Mark-Sweep 相同）：
-///  - 停止世界（stop-the-world）：GC 期间虚拟机不能执行任何指令，停顿时间与堆大小成正比；
-///  - 碎片化：堆中间的空洞无法复用，长寿命大对象与短寿命小对象交错分配会让堆持续增长；
-///  - 标记需要暂停扫描：本实现要求在安全点调用，根集合在回收期间保持不变。
+/// 回收在安全点执行，期间虚拟机暂停且根集合保持不变。
 /// </summary>
 public sealed class MarkSweepCollector
 {
@@ -46,130 +43,92 @@ public sealed class MarkSweepCollector
         heap.ClearAllMarks();
 
         // 2. 标记：从根对象出发，按类型布局精确扫描引用槽。
-        var pending = new Stack<int>();
+        var pending = new Stack<ObjectRef>();
         foreach (var root in roots.EnumerateRoots())
         {
-            if (root > 0)
-            {
-                pending.Push(root);
-            }
+            EnqueueIfUnmarked(heap, pending, root);
         }
 
-        while (pending.Count > 0)
+        while (pending.TryPop(out var reference))
         {
-            var reference = new ObjectRef(pending.Pop());
-            if (!heap.IsAlive(reference) || IsMarked(heap, reference))
-            {
-                continue;
-            }
-
-            SetMarked(heap, reference, true);
             PushChildren(heap, reference, pending);
         }
 
-        // 3. 清除。
-        LastCollected = Sweep(heap);
+        // 3. 清除死对象并压缩堆。
+        LastCollected = heap.CompactUnmarked();
         _memory.CommitSweep();
         return LastCollected;
     }
 
-    private void PushChildren(ManagedHeap heap, ObjectRef reference, Stack<int> pending)
+    private void PushChildren(ManagedHeap heap, ObjectRef reference, Stack<ObjectRef> pending)
     {
+        var slots = heap.GetObjectSlots(reference);
+        var flags = slots[HeapLayout.SyncSlot];
         // 字符串没有子引用。
-        if (heap.HasFlag(reference, HeapLayout.FlagString))
+        if ((flags & HeapLayout.FlagString) != 0)
         {
             return;
         }
 
-        if (heap.HasFlag(reference, HeapLayout.FlagArray))
+        var data = slots[HeapLayout.HeaderSlots..];
+        var typeIndex = slots[HeapLayout.TypeSlot];
+        var layout = (uint)typeIndex < (uint)_layouts.Count ? _layouts[typeIndex] : null;
+        if ((flags & HeapLayout.FlagArray) != 0)
         {
-            var elementType = heap.GetTypeIndex(reference);
-            if (elementType >= 0 && elementType < _layouts.Count && _layouts[elementType].ArrayElementIsReference)
+            if (layout is { IsArray: true })
             {
-                var length = heap.GetArrayLength(reference);
-                for (var i = 0; i < length; i++)
+                if (layout.ArrayElementIsReference)
                 {
-                    var child = heap.GetSlot(reference, HeapLayout.HeaderSlots + i);
-                    if (child > 0)
+                    var stride = layout.ArrayElementSlotCount;
+                    var length = Math.Min(slots[HeapLayout.AuxSlot], data.Length / stride);
+                    for (var i = 0; i < length; i++)
                     {
-                        pending.Push(child);
+                        EnqueueIfUnmarked(heap, pending, data[i * stride]);
                     }
                 }
+            }
+            else
+            {
+                // 未知数组布局沿用保守扫描。
+                ScanSlots(heap, pending, data);
             }
 
             return;
         }
 
         // 异常对象：数据槽 [0] 是消息字符串引用。
-        if (heap.HasFlag(reference, HeapLayout.FlagException))
+        if ((flags & HeapLayout.FlagException) != 0)
         {
-            var message = heap.GetSlot(reference, HeapLayout.HeaderSlots);
-            if (message > 0)
-            {
-                pending.Push(message);
-            }
-
+            EnqueueIfUnmarked(heap, pending, data[0]);
             return;
         }
 
-        var typeIndex = heap.GetTypeIndex(reference);
-        if (typeIndex < 0 || typeIndex >= _layouts.Count)
+        if (layout is null)
         {
-            // 未知布局（例如内置异常定义在类型表末尾时）：保守扫描对象的所有数据槽。
-            var dataSlots = Math.Max(0, heap.GetObjectSize(reference) - HeapLayout.HeaderSlots);
-            for (var i = 0; i < dataSlots; i++)
-            {
-                var child = heap.GetSlot(reference, HeapLayout.HeaderSlots + i);
-                if (child > 0)
-                {
-                    pending.Push(child);
-                }
-            }
-
+            ScanSlots(heap, pending, data);
             return;
         }
 
-        foreach (var offset in _layouts[typeIndex].ReferenceSlots)
+        foreach (var offset in layout.ReferenceSlots)
         {
-            var child = heap.GetSlot(reference, HeapLayout.HeaderSlots + offset);
-            if (child > 0)
-            {
-                pending.Push(child);
-            }
+            EnqueueIfUnmarked(heap, pending, data[offset]);
         }
     }
 
-    private int Sweep(ManagedHeap heap)
+    private static void ScanSlots(ManagedHeap heap, Stack<ObjectRef> pending, ReadOnlySpan<int> data)
     {
-        var collected = 0;
-        var dead = new List<ObjectRef>();
-        foreach (var (reference, _, _, _) in heap.EnumerateObjects())
+        foreach (var value in data)
         {
-            if (IsMarked(heap, reference))
-            {
-                SetMarked(heap, reference, false);
-                continue;
-            }
-
-            dead.Add(reference);
+            EnqueueIfUnmarked(heap, pending, value);
         }
-
-        foreach (var reference in dead)
-        {
-            heap.ClearObject(reference);
-            collected++;
-        }
-
-        heap.RemoveDeadObjects();
-        return collected;
     }
 
-    private static bool IsMarked(ManagedHeap heap, ObjectRef reference) =>
-        (heap.GetSlot(reference, HeapLayout.SyncSlot) & HeapLayout.FlagMarked) != 0;
-
-    private static void SetMarked(ManagedHeap heap, ObjectRef reference, bool marked)
+    private static void EnqueueIfUnmarked(ManagedHeap heap, Stack<ObjectRef> pending, int handle)
     {
-        var sync = heap.GetSlot(reference, HeapLayout.SyncSlot);
-        heap.SetSlot(reference, HeapLayout.SyncSlot, marked ? sync | HeapLayout.FlagMarked : sync & ~HeapLayout.FlagMarked);
+        var reference = new ObjectRef(handle);
+        if (heap.TryMark(reference))
+        {
+            pending.Push(reference);
+        }
     }
 }

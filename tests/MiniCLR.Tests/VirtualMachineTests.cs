@@ -1,3 +1,7 @@
+using MiniCLR.Core.Bytecode;
+using MiniCLR.Core.Diagnostics;
+using MiniCLR.Vm;
+
 namespace MiniCLR.Tests;
 
 /// <summary>阶段 5-6：栈式虚拟机与运行时（对象模型 / 堆）的行为测试。</summary>
@@ -104,6 +108,121 @@ public class VirtualMachineTests
     }
 
     [Test]
+    public void SwitchSelectsMatchingCase()
+    {
+        var output = TestHost.Run("""
+            int grade = 85;
+            string result = "";
+            switch (grade)
+            {
+                case 90:
+                    result = "A";
+                    break;
+                case 85:
+                    result = "B";
+                    break;
+                default:
+                    result = "C";
+                    break;
+            }
+            print(result);
+            """);
+        Assert.That(output, Is.EqualTo("B"));
+    }
+
+    [Test]
+    public void SwitchFallsBackToDefault()
+    {
+        var output = TestHost.Run("""
+            int x = 7;
+            int r = 0;
+            switch (x) { case 1: r = 10; break; case 2: r = 20; break; default: r = 99; break; }
+            print(r);
+            """);
+        Assert.That(output, Is.EqualTo("99"));
+    }
+
+    [Test]
+    public void SwitchOnStringUsesValueEquality()
+    {
+        var output = TestHost.Run("""
+            string kind = "banana";
+            string label = "?";
+            switch (kind)
+            {
+                case "apple": label = "a"; break;
+                case "banana": label = "b"; break;
+            }
+            print(label);
+            """);
+        Assert.That(output, Is.EqualTo("b"));
+    }
+
+    [Test]
+    public void SwitchCaseBreakDoesNotSwallowLoopBreak()
+    {
+        var output = TestHost.Run("""
+            int total = 0;
+            int x = 2;
+            switch (x)
+            {
+                case 2:
+                    int j = 0;
+                    while (j < 5) { j++; if (j == 2) { break; } total += 10; }
+                    break;
+                default: total = 999; break;
+            }
+            print(total);
+            """);
+        Assert.That(output, Is.EqualTo("10"));
+    }
+
+    [Test]
+    public void ParamsPackArgumentsIntoArray()
+    {
+        var output = TestHost.Run("""
+            class Utils
+            {
+                int Sum(params int[] values)
+                {
+                    int total = 0;
+                    foreach (int v in values) { total += v; }
+                    return total;
+                }
+            }
+            Utils u = new Utils();
+            print(u.Sum());
+            print(u.Sum(1, 2, 3));
+            """);
+        Assert.That(output, Is.EqualTo("06"));
+    }
+
+    [Test]
+    public void ParamsWithLeadingFixedArguments()
+    {
+        var output = TestHost.Run("""
+            class Utils
+            {
+                string Join(string sep, params string[] parts)
+                {
+                    string result = "";
+                    int i = 0;
+                    while (i < parts.Length)
+                    {
+                        if (i > 0) { result = result + sep; }
+                        result = result + parts[i];
+                        i++;
+                    }
+                    return result;
+                }
+            }
+            Utils u = new Utils();
+            print(u.Join("-", "a", "b", "c"));
+            """);
+        Assert.That(output, Is.EqualTo("a-b-c"));
+    }
+
+    [Test]
     public void ArraysStoreAndLoad()
     {
         var output = TestHost.Run("""
@@ -178,6 +297,45 @@ public class VirtualMachineTests
     }
 
     [Test]
+    public void StaticInitializerFailureStopsProgramStartup()
+    {
+        var (vm, output, result) = TestHost.RunWithVm("""
+            class M { static int Zero = 0; static int Value = 1 / Zero; }
+            print(99);
+            """);
+
+        Assert.That(result.Success, Is.False);
+        Assert.That(output, Is.Empty);
+        Assert.That(result.Diagnostics, Has.Count.EqualTo(1));
+        Assert.That(vm.Run(), Is.SameAs(result));
+        Assert.That(vm.Resume(), Is.SameAs(result));
+        Assert.That(vm.InstructionCount, Is.EqualTo(result.InstructionsExecuted));
+    }
+
+    [Test]
+    public void PauseAfterStaticStoreExecutesItAndResumesStartup()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("class M { static int Value = 7; } print(M.Value);"));
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(image, new VirtualMachineOptions { Output = output });
+        vm.SetDebugHook((_, _, instruction) => instruction.OpCode == OpCode.StSfld
+            ? DebugHookResult.PauseAfter
+            : DebugHookResult.Continue);
+
+        var paused = vm.Run();
+
+        Assert.That(paused.Success, Is.True, paused.ErrorMessage);
+        Assert.That(vm.Statics.Get(0), Is.EqualTo(7));
+        Assert.That(vm.CallStack.Count, Is.EqualTo(1));
+        Assert.That(output.ToString(), Is.Empty);
+
+        var resumed = vm.Resume();
+
+        Assert.That(resumed.Success, Is.True, resumed.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("7"));
+    }
+
+    [Test]
     public void InheritanceInheritsFields()
     {
         var output = TestHost.Run("""
@@ -201,6 +359,19 @@ public class VirtualMachineTests
             """);
 
         Assert.That(output, Is.EqualTo("4"));
+    }
+
+    [Test]
+    public void VirtualDispatchLocatesReceiverBeforeScalarAndWideArguments()
+    {
+        var output = TestHost.Run("""
+            class Base { virtual float Scale(int x, float y) { return 0.0; } }
+            class Derived extends Base { override float Scale(int x, float y) { return x + y; } }
+            Base value = new Derived();
+            print(value.Scale(7, 2.5));
+            """);
+
+        Assert.That(output, Is.EqualTo("9.5"));
     }
 
     [Test]
@@ -293,6 +464,176 @@ public class VirtualMachineTests
     }
 
     [Test]
+    public void FinallyRunsAfterNormalCompletionCatchAndCatchReturn()
+    {
+        var output = TestHost.Run("""
+            class M {
+                static float Read() {
+                    try { throw new exception("t"); }
+                    catch (exception e) { print(e.Message); return 2.5; }
+                    finally { print("f"); }
+                    return 99.0;
+                }
+            }
+            try { print("n"); }
+            catch (exception e) { print("unreachable"); }
+            finally { print("f"); }
+            print(M.Read());
+            """);
+
+        Assert.That(output, Is.EqualTo("nftf2.5"));
+    }
+
+    [Test]
+    public void FinallyRunsOnLoopTransfersOnlyWhenTheyExitTheProtectedRegion()
+    {
+        var output = TestHost.Run("""
+            int i = 0;
+            while (i < 3) {
+                i++;
+                try {
+                    int j = 0;
+                    while (j < 2) {
+                        j++;
+                        if (j == 1) { continue; }
+                        break;
+                    }
+                    if (i == 1) { continue; }
+                    break;
+                } finally { print(i); }
+            }
+            print("done");
+            """);
+
+        Assert.That(output, Is.EqualTo("12done"));
+    }
+
+    [Test]
+    public void NestedFinallyUnwindsAcrossFramesAndPreservesThrowLocation()
+    {
+        var (_, output, result) = TestHost.RunWithVm("""
+            class M {
+                static void Fail() {
+                    try { throw new exception("original"); }
+                    finally { print("a"); }
+                }
+            }
+            try {
+                try { M.Fail(); }
+                finally { print("b"); }
+            } finally { print("c"); }
+            """);
+
+        Assert.That(output, Is.EqualTo("abc"));
+        Assert.That(result.Success, Is.False);
+        Assert.That(result.Diagnostics[0].Message, Does.Contain("original"));
+        Assert.That(result.Diagnostics[0].Span.StartLine, Is.EqualTo(3));
+    }
+
+    [Test]
+    public void FinallyCanHandleItsOwnExceptionAndResumeTheOriginalTransfer()
+    {
+        var output = TestHost.Run("""
+            class M {
+                static void Fail() { throw new exception("inner"); }
+            }
+            try {
+                try { throw new exception("outer"); }
+                finally {
+                    try { M.Fail(); }
+                    catch (exception e) { print(e.Message); }
+                    finally { print("f"); }
+                }
+            } catch (exception e) { print(e.Message); }
+            """);
+
+        Assert.That(output, Is.EqualTo("innerfouter"));
+    }
+
+    [Test]
+    public void UnhandledExceptionFromFinallyReplacesPendingReturnOrException()
+    {
+        var output = TestHost.Run("""
+            class M {
+                static int Read() {
+                    try { return 99; }
+                    finally { throw new exception("return replaced"); }
+                    return 0;
+                }
+            }
+            try { print(M.Read()); }
+            catch (exception e) { print(e.Message); }
+            try {
+                try {
+                    try { throw new exception("original"); }
+                    finally { throw new exception("exception replaced"); }
+                } finally { print(" / "); }
+            } catch (exception e) { print(e.Message); }
+            """);
+
+        Assert.That(output, Is.EqualTo("return replaced / exception replaced"));
+    }
+
+    [Test]
+    public void PendingFinallyReturnAndExceptionSurviveCollection()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            class M {
+                static string Read() {
+                    try { return "returned"; }
+                    finally { string other = "no"; }
+                    return "unreachable";
+                }
+                static void Fail() {
+                    try { throw new exception("exception"); }
+                    finally { string other = "no"; }
+                }
+            }
+            print(M.Read());
+            try { M.Fail(); }
+            catch (exception e) { print(e.Message); }
+            """));
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(image, new VirtualMachineOptions { Output = output });
+        var collectionCount = 0;
+        vm.SetDebugHook((machine, _, instruction) =>
+        {
+            if (instruction.OpCode == OpCode.EndFinally)
+            {
+                machine.CollectGarbage();
+                collectionCount++;
+            }
+
+            return DebugHookResult.Continue;
+        });
+
+        var result = vm.Run();
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(collectionCount, Is.EqualTo(2));
+        Assert.That(output.ToString(), Is.EqualTo("returnedexception"));
+    }
+
+    [TestCase("print(text.Substring(-1));", "Substring")]
+    [TestCase("print(text.Substring(2, 2147483647));", "Substring")]
+    [TestCase("int[] values = new int[2147483647];", "数组长度")]
+    [TestCase("float[] values = new float[2147483647];", "数组长度")]
+    [TestCase("print(text.Contains(null));", "NullReferenceException")]
+    [TestCase("print(text.Replace(\"\", \"x\"));", "Replace")]
+    public void BuiltinFailuresRunFinallyBeforeTheOuterCatch(string statement, string expectedMessage)
+    {
+        var output = TestHost.Run($$"""
+            string text = "abc";
+            try {
+                try { {{statement}} print("unreachable"); }
+                finally { print("finally:"); }
+            } catch (exception e) { print(e.Message); }
+            """);
+
+        Assert.That(output, Does.StartWith("finally:").And.Contain(expectedMessage));
+    }
+
+    [Test]
     public void UncaughtExceptionEndsWithDiagnostic()
     {
         var (_, output, runtime) = TestHost.RunWithVm("int zero = 0; print(1 / zero);");
@@ -300,6 +641,52 @@ public class VirtualMachineTests
         Assert.That(runtime.Success, Is.False);
         Assert.That(runtime.Diagnostics, Is.Not.Empty);
         Assert.That(output, Is.Empty);
+    }
+
+    /// <summary>运行时错误应报到触发异常的语句行，而非入口位置。</summary>
+    [Test]
+    public void RuntimeErrorReportsStatementLine()
+    {
+        var (_, _, runtime) = TestHost.RunWithVm("""
+            int a = 10;
+            int b = 20;
+            int[] arr = new int[2];
+            int sum = a + b;
+            arr[9] = sum;
+            print(sum);
+            """);
+
+        Assert.That(runtime.Success, Is.False);
+        Assert.That(runtime.Diagnostics, Is.Not.Empty);
+        Assert.That(runtime.Diagnostics[0].Span.StartLine, Is.EqualTo(5), "应指向 arr[9] 所在行");
+    }
+
+    /// <summary>异常在深层方法抛出、调用栈被弹出后仍能定位源头行。</summary>
+    [Test]
+    public void RuntimeErrorInNestedCallReportsOriginLine()
+    {
+        var (_, output, result) = TestHost.RunWithVm("""
+            class Calc
+            {
+                int divide(int a, int b)
+                {
+                    int result = a / b;
+                    return result;
+                }
+
+                int compute(int x)
+                {
+                    int y = divide(x, 0);
+                    return y;
+                }
+            }
+            Calc c = new Calc();
+            int main = c.compute(10);
+            print(main);
+            """);
+
+        Assert.That(result.Success, Is.False);
+        Assert.That(result.Diagnostics[0].Span.StartLine, Is.EqualTo(5), "应指向 divide 中的 a/b 所在行");
     }
 
     [Test]
@@ -327,5 +714,72 @@ public class VirtualMachineTests
         Assert.That(result.PeakStackSlots, Is.GreaterThan(0));
         Assert.That(vm.CallStack.Count, Is.EqualTo(0), "程序结束后调用栈应为空");
         Assert.That(output, Is.EqualTo("4950"));
+    }
+
+    [Test]
+    public void StackLimitAppliesBeforeReservingEntryLocals()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("float first = 1.0; float second = 2.0;"));
+        var vm = new VirtualMachine(image, new VirtualMachineOptions { MaxStackSlots = 3 });
+
+        var result = vm.Run();
+
+        Assert.That(result.Success, Is.False);
+        Assert.That(result.InstructionsExecuted, Is.Zero);
+        Assert.That(result.Diagnostics.Single().Code, Is.EqualTo(DiagnosticCodes.StackOverflow));
+    }
+
+    [Test]
+    public void StackGrowsAndReportsReservedLocalSlots()
+    {
+        var declarations = string.Join('\n', Enumerable.Range(0, 300).Select(i => $"int local{i} = {i};"));
+        var image = ImageBuilder.Build(TestHost.Compile(declarations + "\nprint(local0 + local299);"));
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(image, new VirtualMachineOptions { MaxStackSlots = 302, Output = output });
+
+        var result = vm.Run();
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(result.PeakStackSlots, Is.EqualTo(302));
+        Assert.That(output.ToString(), Is.EqualTo("299"));
+    }
+
+    [Test]
+    public void StringSplitProducesAStringArrayThatSurvivesCollection()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            string text = "a,b";
+            object parts = text.Split(',');
+            print(parts is string[]);
+            print(((string[])parts)[1]);
+            """));
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(image, new VirtualMachineOptions { GcThresholdSlots = 4, Output = output });
+
+        var result = vm.Run();
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(result.CollectionCount, Is.GreaterThan(1));
+        Assert.That(output.ToString(), Is.EqualTo("trueb"));
+    }
+
+    /// <summary>
+    /// 性能基准会执行约 17 万条指令，并记录指令数、耗时和吞吐供对比。
+    /// 用例校验执行结果，耗时仅用于观察。
+    /// </summary>
+    [Test]
+    public void BenchmarkInterpretedLoop()
+    {
+        var (_, output, result) = TestHost.RunWithVm(
+            "int s = 0; for (int i = 0; i < 10000; i++) { s += i; } print(s);");
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output, Is.EqualTo("49995000"));
+        Assert.That(result.InstructionsExecuted, Is.GreaterThan(50_000), "基准应产生足够多的指令以具备参考意义");
+        var elapsed = Math.Max(1, result.ElapsedMilliseconds);
+        var mips = result.InstructionsExecuted / (double)elapsed / 1000.0;
+        TestContext.Out.WriteLine(
+            $"[benchmark] instructions={result.InstructionsExecuted}, elapsed={result.ElapsedMilliseconds}ms, " +
+            $"throughput≈{mips:F2}M instr/s, peakStack={result.PeakStackSlots}, collections={result.CollectionCount}");
     }
 }

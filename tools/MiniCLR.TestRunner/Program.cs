@@ -28,7 +28,7 @@ internal static class RunnerHost
         选项:
           --filter <子串>        只运行测试全名（FullName）包含该子串的测试（不区分大小写）
           --timeout <秒>         看门狗：超过该时长仍未跑完则强制结束并返回 1（默认 120）
-          --diagnose             打印诊断信息到 stderr
+          --diagnose             显示通过用例的输出，并将运行器诊断信息写入 stderr
           -h, --help             显示本帮助
 
         退出码:

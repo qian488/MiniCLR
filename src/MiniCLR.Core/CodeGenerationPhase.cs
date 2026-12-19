@@ -20,6 +20,22 @@ internal static class CodeGenerationPhase
         var generator = new CodeGenerator(compilation, image, diagnostics);
         var bodies = generator.Emit(program);
 
+        foreach (var method in image.Methods)
+        {
+            image.GetTypeInfoIndex(method.DeclaringType.Type);
+        }
+
+        foreach (var type in compilation.OrderedTypes)
+        {
+            image.GetTypeInfoIndex(type.Type);
+        }
+
+        image.GetTypeInfoIndex(TypeSymbol.MakeArray(compilation.StringType.Type));
+        for (var i = 0; i < image.TypeInfos.Count; i++)
+        {
+            image.GetTypeInfoIndex(image.TypeInfos[i].ElementType);
+        }
+
         // 方法表顺序 = 方法索引顺序：入口最先登记，随后是运行时辅助方法，再按用户方法登记顺序。
         var methods = image.Methods.Select(m =>
         {

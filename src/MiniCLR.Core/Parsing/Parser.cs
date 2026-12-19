@@ -327,6 +327,10 @@ public sealed class Parser
         }
 
         var nameToken = Expect(TokenKind.Identifier, "类型名");
+        if (Check(TokenKind.Less))
+        {
+            SkipGenericSyntax();
+        }
         _declaringTypeName = nameToken.Text;
         _declaringTypeIsClass = !isInterface;
         TypeReference? baseClass = null;
@@ -674,9 +678,21 @@ public sealed class Parser
             do
             {
                 var start = Current.Span;
+                var isParams = Match(TokenKind.KwParams);
                 var type = ParseTypeReference();
                 var nameToken = Expect(TokenKind.Identifier, "参数名");
-                parameters.Add(new ParameterDeclaration { Name = nameToken.Text, Type = type, Span = start.To(nameToken.Span) });
+                if (isParams && !type.IsArray)
+                {
+                    Report(DiagnosticCodes.TypeMismatch, "params 参数必须是数组类型。", start.To(nameToken.Span));
+                }
+
+                parameters.Add(new ParameterDeclaration
+                {
+                    Name = nameToken.Text,
+                    Type = type,
+                    IsParams = isParams,
+                    Span = start.To(nameToken.Span),
+                });
             }
             while (Match(TokenKind.Comma));
         }
@@ -709,6 +725,10 @@ public sealed class Parser
         {
             var nameToken = Advance();
             result = new TypeReference { Name = nameToken.Text, Span = start.To(nameToken.Span) };
+            if (Check(TokenKind.Less))
+            {
+                SkipGenericSyntax();
+            }
         }
         else
         {
@@ -724,6 +744,53 @@ public sealed class Parser
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// 泛型语法（<c>Box&lt;T&gt;</c>）暂未实现：给出明确诊断并跳过整段尖括号内容，
+    /// 避免后续解析产生一堆连锁错误。跳过后类型按非泛型名处理。
+    /// </summary>
+    private void SkipGenericSyntax()
+    {
+        Report(DiagnosticCodes.UnexpectedToken,
+            "MiniCLR 暂不支持泛型类型（如 Box<T>），请改用具体类型或 object。",
+            Current.Span);
+        if (!Check(TokenKind.Less))
+        {
+            return;
+        }
+
+        var depth = 0;
+        while (!Check(TokenKind.EndOfFile))
+        {
+            if (Check(TokenKind.Less))
+            {
+                depth++;
+                Advance();
+            }
+            else if (Check(TokenKind.Greater))
+            {
+                depth--;
+                Advance();
+                if (depth <= 0)
+                {
+                    break;
+                }
+            }
+            else if (Check(TokenKind.GreaterGreater))
+            {
+                depth -= 2;
+                Advance();
+                if (depth <= 0)
+                {
+                    break;
+                }
+            }
+            else
+            {
+                Advance();
+            }
+        }
     }
 
     // =========================================================== 语句 ===========================================================
@@ -772,6 +839,8 @@ public sealed class Parser
                 return new EmptyStatement { Span = start };
             case TokenKind.KwIf:
                 return ParseIf();
+            case TokenKind.KwSwitch:
+                return ParseSwitch();
             case TokenKind.KwWhile:
                 return ParseWhile();
             case TokenKind.KwFor:
@@ -886,6 +955,75 @@ public sealed class Parser
         }
 
         return new IfStatement { Condition = condition, Then = then, Else = otherwise, Span = start.To(Current.Span) };
+    }
+
+    private Statement ParseSwitch()
+    {
+        var start = Current.Span;
+        Advance();
+        Expect(TokenKind.LeftParen, "左圆括号");
+        var value = ParseExpression();
+        Expect(TokenKind.RightParen, "右圆括号");
+        Expect(TokenKind.LeftBrace, "左花括号");
+
+        var cases = new List<SwitchCase>();
+        while (!Check(TokenKind.RightBrace) && !Check(TokenKind.EndOfFile))
+        {
+            Expression? label = null;
+            var isDefault = false;
+            if (Match(TokenKind.KwCase))
+            {
+                label = ParseExpression();
+            }
+            else if (Match(TokenKind.KwDefault))
+            {
+                isDefault = true;
+            }
+            else
+            {
+                Report(DiagnosticCodes.ExpectedToken, "应为 case 或 default，但遇到 " + Current.Describe() + "。", Current.Span);
+                Advance();
+                continue;
+            }
+
+            Expect(TokenKind.Colon, "冒号");
+
+            var statements = new List<Statement>();
+            while (!Check(TokenKind.KwCase) && !Check(TokenKind.KwDefault) &&
+                   !Check(TokenKind.RightBrace) && !Check(TokenKind.EndOfFile))
+            {
+                // case 分支降级为互斥的 if/else，分支执行完自然跳出，
+                // 因此顶层的 break; 是冗余的，直接吞掉以兼容 C# 书写习惯。
+                if (Check(TokenKind.KwBreak) && Peek().Kind == TokenKind.Semicolon)
+                {
+                    Advance();
+                    Advance();
+                    continue;
+                }
+
+                var before = _index;
+                var statement = ParseStatement();
+                if (statement is not null)
+                {
+                    statements.Add(statement);
+                }
+
+                if (_index == before)
+                {
+                    Advance();
+                }
+            }
+
+            cases.Add(new SwitchCase
+            {
+                Label = label,
+                IsDefault = isDefault,
+                Statements = statements,
+            });
+        }
+
+        var end = Expect(TokenKind.RightBrace, "右花括号");
+        return new SwitchStatement { Value = value, Cases = cases, Span = start.To(end.Span) };
     }
 
     private Statement ParseWhile()

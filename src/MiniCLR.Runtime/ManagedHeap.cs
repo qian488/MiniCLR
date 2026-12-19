@@ -1,36 +1,30 @@
 namespace MiniCLR.Runtime;
 
 /// <summary>
-/// 托管堆：基于槽位的标记-清除（Mark-Sweep）垃圾回收器。
-///
-/// 为什么用「槽位数组 + 整数句柄」而不是 .NET 对象图？
-///  - 虚拟机需要完全由自己掌控的对象布局（对象头、字段槽位、数组元素），GC 才能精确扫描；
-///    同时避免宿主 GC 与虚拟机 GC 互相绕过、语义不清的问题。
-///  - 句柄是整数下标，复制、比较、存储在求值栈上的成本与 int 相同，也便于调试器观察与 GC 测试。
-///
-/// 分配：线性分配（bump allocation），所有槽位清零；
-/// 回收：标记阶段从根集合（求值栈 / 栈帧 / 静态字段 / 挂起异常）出发置位对象标记位；
-///       清除阶段删除死对象并收缩堆顶。堆中间的空洞暂不复用——这正是经典 Mark-Sweep 的碎片问题。
+/// 托管堆：对象存储在线性槽位数组中，由独立的整数句柄寻址。
+/// GC 将存活对象移到连续的槽位，并同步更新句柄映射。
 /// </summary>
 public sealed class ManagedHeap
 {
     private int[] _slots;
-    private int _top;
+    private readonly int _initialCapacity;
+    private int _top = 1;
 
-    private readonly List<int> _objectStarts = new();
-    private readonly List<int> _objectSizes = new();
-    private readonly Dictionary<int, int> _startToIndex = new();
+    private readonly List<(int Handle, int Start, int Size)> _objects = new();
+    // 句柄 0 保留给 null。正值为对象表序号加 1，空闲句柄用非正值链接到下一个空闲句柄。
+    private int[] _handleToIndex = new int[16];
+    private int _nextHandle = 1;
+    private int _firstFreeHandle;
 
-    private readonly List<string> _strings = new();
+    private readonly List<string?> _strings = new();
+    private readonly Stack<int> _freeStringSlots = new();
     private int _gcCount;
 
     /// <summary>创建一个托管堆。</summary>
     public ManagedHeap(int initialSlots = 65536)
     {
-        _slots = new int[Math.Max(64, initialSlots) + 1];
-
-        // 句柄 0 保留给 null：第一个对象从槽位 1 开始分配，保证「句柄 0 = 空引用」成立。
-        _top = 1;
+        _initialCapacity = checked(Math.Max(64, initialSlots) + 1);
+        _slots = new int[_initialCapacity];
     }
 
     /// <summary>分配的总槽位数（1 槽 = 4 字节），用于统计。</summary>
@@ -40,13 +34,16 @@ public sealed class ManagedHeap
     public int CollectionCount => _gcCount;
 
     /// <summary>当前活跃对象数量。</summary>
-    public int LiveObjectCount => _objectStarts.Count;
+    public int LiveObjectCount => _objects.Count;
 
     /// <summary>堆高水位（槽位）。</summary>
     public int HeapSize => _top;
 
-    /// <summary>字符串表大小。</summary>
-    public int StringCount => _strings.Count;
+    /// <summary>当前槽位数组的容量，含保留的槽位 0。</summary>
+    public int CapacitySlots => _slots.Length;
+
+    /// <summary>当前由字符串表持有的字符串数量。</summary>
+    public int StringCount => _strings.Count - _freeStringSlots.Count;
 
     /// <summary>登记一次回收（由回收器调用）。</summary>
     public void OnCollected() => _gcCount++;
@@ -54,194 +51,270 @@ public sealed class ManagedHeap
     /// <summary>枚举堆中所有存活对象。</summary>
     public IEnumerable<(ObjectRef Reference, int TypeIndex, int Flags, int Slots)> EnumerateObjects()
     {
-        for (var i = 0; i < _objectStarts.Count; i++)
+        for (var i = 0; i < _objects.Count; i++)
         {
-            var start = _objectStarts[i];
-            yield return (new ObjectRef(start), _slots[start + HeapLayout.TypeSlot], _slots[start + HeapLayout.SyncSlot], _objectSizes[i]);
+            var (handle, start, size) = _objects[i];
+            yield return (new ObjectRef(handle), _slots[start + HeapLayout.TypeSlot], _slots[start + HeapLayout.SyncSlot], size);
         }
     }
 
-    /// <summary>读取槽位（调试器用）。</summary>
+    /// <summary>读取物理槽位（调试器用）。对象在 GC 后的位置可能改变。</summary>
     public int ReadSlot(int slot) => _slots[slot];
 
     /// <summary>分配对象：<paramref name="dataSlots"/> 个数据槽，所有槽清零。</summary>
     public ObjectRef Allocate(int typeIndex, int flags, int dataSlots, int aux = 0)
     {
-        var size = HeapLayout.HeaderSlots + dataSlots;
-        EnsureCapacity(_top + size);
+        ArgumentOutOfRangeException.ThrowIfNegative(dataSlots);
+        var size = checked(HeapLayout.HeaderSlots + dataSlots);
+        var end = checked(_top + size);
+        EnsureCapacity(ref _slots, end);
+        _objects.EnsureCapacity(_objects.Count + 1);
 
+        var handle = AllocateHandle();
         var start = _top;
-        Array.Clear(_slots, start, size);
-
         _slots[start + HeapLayout.TypeSlot] = typeIndex;
         _slots[start + HeapLayout.SyncSlot] = flags;
         _slots[start + HeapLayout.AuxSlot] = aux;
-        _top += size;
+        _top = end;
 
-        _startToIndex[start] = _objectStarts.Count;
-        _objectStarts.Add(start);
-        _objectSizes.Add(size);
+        _handleToIndex[handle] = _objects.Count + 1;
+        _objects.Add((handle, start, size));
         TotalAllocatedSlots += size;
-        return new ObjectRef(start);
+        return new ObjectRef(handle);
+    }
+
+    private int AllocateHandle()
+    {
+        if (_firstFreeHandle != 0)
+        {
+            var handle = _firstFreeHandle;
+            _firstFreeHandle = -_handleToIndex[handle];
+            return handle;
+        }
+
+        EnsureCapacity(ref _handleToIndex, checked(_nextHandle + 1));
+        return _nextHandle++;
     }
 
     /// <summary>分配字符串：内容保存在宿主字符串表中，对象的 Aux 槽保存句柄。</summary>
     public ObjectRef AllocateString(string value)
     {
+        ArgumentNullException.ThrowIfNull(value);
+        if (_freeStringSlots.TryPeek(out var index))
+        {
+            var reference = Allocate(-1, HeapLayout.FlagString, 0, aux: index);
+            _freeStringSlots.Pop();
+            _strings[index] = value;
+            return reference;
+        }
+
+        var indexToAdd = _strings.Count;
+        _strings.EnsureCapacity(indexToAdd + 1);
+        _freeStringSlots.EnsureCapacity(indexToAdd + 1);
+        var newReference = Allocate(-1, HeapLayout.FlagString, 0, aux: indexToAdd);
         _strings.Add(value);
-        return Allocate(-1, HeapLayout.FlagString, 0, aux: _strings.Count - 1);
+        return newReference;
     }
 
-    private void EnsureCapacity(int required)
+    private static void EnsureCapacity(ref int[] slots, int required)
     {
-        if (required <= _slots.Length)
+        if (required <= slots.Length)
         {
             return;
         }
 
-        var newSize = Math.Max(required, _slots.Length * 2);
-        Array.Resize(ref _slots, newSize);
+        var newSize = (int)Math.Min(Array.MaxLength, Math.Max(required, (long)slots.Length * 2));
+        if (newSize < required)
+        {
+            throw new OutOfMemoryException();
+        }
+        Array.Resize(ref slots, newSize);
     }
 
     // ---------------------------------------------------------------- 对象访问 ----------------------------------------------------------------
 
     /// <summary>读取对象的第 <paramref name="offset"/> 个槽（0 起，含对象头）。</summary>
-    public int GetSlot(ObjectRef reference, int offset)
-    {
-        EnsureValid(reference);
-        return _slots[reference.Index + offset];
-    }
+    public int GetSlot(ObjectRef reference, int offset) => GetObjectSlots(reference)[offset];
 
     /// <summary>写入对象的第 <paramref name="offset"/> 个槽。</summary>
-    public void SetSlot(ObjectRef reference, int offset, int value)
-    {
-        EnsureValid(reference);
-        _slots[reference.Index + offset] = value;
-    }
+    public void SetSlot(ObjectRef reference, int offset, int value) => GetObjectSlots(reference)[offset] = value;
 
-    private void EnsureValid(ObjectRef reference)
+    internal Span<int> GetObjectSlots(ObjectRef reference)
     {
-        if (reference.Index <= 0 || reference.Index >= _top)
+        var index = FindObjectIndex(reference);
+        if (index < 0)
         {
             throw new InvalidOperationException("非法的对象引用：" + reference.Index);
         }
+
+        var (_, start, size) = _objects[index];
+        return _slots.AsSpan(start, size);
     }
 
-    /// <summary>对象类型索引（数组为元素类型索引，字符串 / 内置异常为 -1）。</summary>
-    public int GetTypeIndex(ObjectRef reference) => _slots[reference.Index + HeapLayout.TypeSlot];
+    /// <summary>对象类型索引（数组为数组类型索引，字符串为 -1）。</summary>
+    public int GetTypeIndex(ObjectRef reference) => GetSlot(reference, HeapLayout.TypeSlot);
 
     /// <summary>数组长度 / 句柄等附加信息。</summary>
-    public int GetAux(ObjectRef reference) => _slots[reference.Index + HeapLayout.AuxSlot];
+    public int GetAux(ObjectRef reference) => GetSlot(reference, HeapLayout.AuxSlot);
 
     /// <summary>数组长度。</summary>
-    public int GetArrayLength(ObjectRef reference) => _slots[reference.Index + HeapLayout.AuxSlot];
+    public int GetArrayLength(ObjectRef reference) => GetAux(reference);
 
     /// <summary>字符串内容。</summary>
     public string GetString(ObjectRef reference)
     {
-        if (!HasFlag(reference, HeapLayout.FlagString))
+        var slots = GetObjectSlots(reference);
+        if ((slots[HeapLayout.SyncSlot] & HeapLayout.FlagString) == 0)
         {
             throw new InvalidOperationException("句柄 " + reference.Index + " 不是字符串对象。");
         }
 
-        var index = _slots[reference.Index + HeapLayout.AuxSlot];
-        if (index < 0 || index >= _strings.Count)
+        var index = slots[HeapLayout.AuxSlot];
+        if ((uint)index >= (uint)_strings.Count || _strings[index] is not { } value)
         {
-            throw new InvalidOperationException("句柄 " + reference.Index + " 的字符串索引 " + index + " 越界。");
+            throw new InvalidOperationException("句柄 " + reference.Index + " 的字符串索引 " + index + " 无效。");
         }
 
-        return _strings[index];
+        return value;
     }
 
     /// <summary>对象是否具有指定标记。</summary>
-    public bool HasFlag(ObjectRef reference, int flag) =>
-        reference.Index > 0 && reference.Index < _top && (_slots[reference.Index + HeapLayout.SyncSlot] & flag) != 0;
+    public bool HasFlag(ObjectRef reference, int flag)
+    {
+        var index = FindObjectIndex(reference);
+        return index >= 0 && (_slots[_objects[index].Start + HeapLayout.SyncSlot] & flag) != 0;
+    }
 
     /// <summary>句柄是否指向堆中的对象。</summary>
-    public bool IsAlive(ObjectRef reference) =>
-        reference.Index > 0 && reference.Index < _top && _startToIndex.ContainsKey(reference.Index);
+    public bool IsAlive(ObjectRef reference) => FindObjectIndex(reference) >= 0;
 
     /// <summary>对象占用的槽位数。</summary>
-    public int GetObjectSize(ObjectRef reference) =>
-        _startToIndex.TryGetValue(reference.Index, out var index) ? _objectSizes[index] : 0;
+    public int GetObjectSize(ObjectRef reference)
+    {
+        var index = FindObjectIndex(reference);
+        return index >= 0 ? _objects[index].Size : 0;
+    }
 
-    /// <summary>把对象的所有槽清零（清除阶段避免残留句柄造成假引用）。</summary>
+    private int FindObjectIndex(ObjectRef reference)
+    {
+        var handle = reference.Index;
+        return (uint)handle < (uint)_nextHandle ? _handleToIndex[handle] - 1 : -1;
+    }
+
+    /// <summary>清零对象的槽位并写入死亡标记，等待压缩时移除。</summary>
     public void ClearObject(ObjectRef reference)
     {
-        if (!_startToIndex.TryGetValue(reference.Index, out var index))
+        var index = FindObjectIndex(reference);
+        if (index < 0)
         {
             return;
         }
 
-        Array.Clear(_slots, _objectStarts[index], _objectSizes[index]);
-        // 类型槽写入「已死」标记：不能用 0，因为 0 是合法的类型索引（object）。
-        _slots[_objectStarts[index] + HeapLayout.TypeSlot] = HeapLayout.DeadTypeMarker;
+        var (_, start, size) = _objects[index];
+        ReleaseString(start, _slots[start + HeapLayout.SyncSlot]);
+        Array.Clear(_slots, start, size);
+        _slots[start + HeapLayout.TypeSlot] = HeapLayout.DeadTypeMarker;
+    }
+
+    private void ReleaseString(int start, int flags)
+    {
+        if ((flags & HeapLayout.FlagString) != 0)
+        {
+            var index = _slots[start + HeapLayout.AuxSlot];
+            if ((uint)index < (uint)_strings.Count && _strings[index] is not null)
+            {
+                _strings[index] = null;
+                _freeStringSlots.Push(index);
+            }
+        }
     }
 
     /// <summary>
-    /// 删除死对象（槽位已清零）并收缩堆顶，返回删除的对象数。
-    /// 堆中间的空洞暂不合并（碎片问题），后续分配仍然线性增长。
+    /// 删除已由 <see cref="ClearObject"/> 清除的对象并压缩堆，返回删除的对象数。
     /// </summary>
-    public int RemoveDeadObjects()
-    {
-        var collected = 0;
-        for (var i = _objectStarts.Count - 1; i >= 0; i--)
-        {
-            var start = _objectStarts[i];
-            if (IsCleared(start))
-            {
-                _startToIndex.Remove(start);
-                _objectStarts.RemoveAt(i);
-                _objectSizes.RemoveAt(i);
-                collected++;
-            }
-        }
+    public int RemoveDeadObjects() => Compact(sweepUnmarked: false);
 
-        // 从尾部回收连续空洞，收缩高水位（槽位 0 保留，不回收）。
-        while (_objectStarts.Count > 0)
+    /// <summary>清除未标记对象，并将存活对象移到堆的起始区域。</summary>
+    internal int CompactUnmarked() => Compact(sweepUnmarked: true);
+
+    private int Compact(bool sweepUnmarked)
+    {
+        var count = _objects.Count;
+        var survivors = 0;
+        var nextStart = 1;
+        for (var read = 0; read < count; read++)
         {
-            var lastStart = _objectStarts[^1];
-            var lastEnd = lastStart + _objectSizes[^1];
-            if (lastEnd == _top && IsCleared(lastStart))
+            var (handle, start, size) = _objects[read];
+            var flags = _slots[start + HeapLayout.SyncSlot];
+            if (IsCleared(start, flags) || (sweepUnmarked && (flags & HeapLayout.FlagMarked) == 0))
             {
-                _startToIndex.Remove(lastStart);
-                _objectStarts.RemoveAt(_objectStarts.Count - 1);
-                _objectSizes.RemoveAt(_objectStarts.Count);
-                collected++;
+                ReleaseString(start, flags);
+                _handleToIndex[handle] = -_firstFreeHandle;
+                _firstFreeHandle = handle;
                 continue;
             }
 
-            break;
-        }
-
-        // 收缩后重新计算高水位：必须是「所有存活对象的末尾」与 1 的最大值。
-        // 直接把它设为最后一个空洞的起点是错的——后面的存活对象会掉到 _top 之外而被判为非法句柄。
-        var newTop = 1;
-        for (var i = 0; i < _objectStarts.Count; i++)
-        {
-            var end = _objectStarts[i] + _objectSizes[i];
-            if (end > newTop)
+            if (sweepUnmarked)
             {
-                newTop = end;
+                _slots[start + HeapLayout.SyncSlot] = flags & ~HeapLayout.FlagMarked;
             }
+
+            if (nextStart != start)
+            {
+                // 源和目标可能重叠，按物理地址从低到高搬移保证后续对象可读。
+                Array.Copy(_slots, start, _slots, nextStart, size);
+                _objects[survivors] = (handle, nextStart, size);
+                _handleToIndex[handle] = survivors + 1;
+            }
+
+            survivors++;
+            nextStart += size;
         }
 
-        _top = Math.Max(newTop, 1);
+        _objects.RemoveRange(survivors, count - survivors);
+        Array.Clear(_slots, nextStart, _top - nextStart);
+        _top = nextStart;
 
-        return collected;
+        // 存活数据降到容量的四分之一时回收过大的数组，并留出后续分配空间。
+        if (_slots.Length > _initialCapacity && _top <= _slots.Length / 4)
+        {
+            Array.Resize(ref _slots, Math.Max(_initialCapacity, _top * 2));
+        }
+
+        return count - survivors;
     }
 
-    private bool IsCleared(int start) =>
+    private bool IsCleared(int start, int flags) =>
         _slots[start + HeapLayout.TypeSlot] == HeapLayout.DeadTypeMarker &&
-        _slots[start + HeapLayout.SyncSlot] == 0 &&
+        flags == 0 &&
         _slots[start + HeapLayout.AuxSlot] == 0;
 
     /// <summary>清除所有 GC 标记位。</summary>
     public void ClearAllMarks()
     {
-        foreach (var start in _objectStarts)
+        foreach (var (_, start, _) in _objects)
         {
             _slots[start + HeapLayout.SyncSlot] &= ~HeapLayout.FlagMarked;
         }
+    }
+
+    /// <summary>标记首次发现的存活对象，避免把重复引用压入标记栈。</summary>
+    internal bool TryMark(ObjectRef reference)
+    {
+        var index = FindObjectIndex(reference);
+        if (index < 0)
+        {
+            return false;
+        }
+
+        var start = _objects[index].Start;
+        var flags = _slots[start + HeapLayout.SyncSlot];
+        if ((flags & HeapLayout.FlagMarked) != 0 || IsCleared(start, flags))
+        {
+            return false;
+        }
+
+        _slots[start + HeapLayout.SyncSlot] = flags | HeapLayout.FlagMarked;
+        return true;
     }
 }

@@ -290,18 +290,19 @@ public static class Program
         }
 
         Console.WriteLine("MiniCLR 调试器。命令：continue(c) / step(s) / next(n) / out(o) / vars / statics / bt / quit(q)");
-        var running = true;
         var lastResult = vm.Run();
-        running = !vm.GetStackTrace().Any() || session.IsPaused;
         if (!session.IsPaused)
         {
             PrintDiagnostics(lastResult.Diagnostics);
-            Console.WriteLine("程序已运行完毕（没有命中任何断点）。");
+            if (lastResult.Success)
+            {
+                Console.WriteLine("程序已运行完毕（没有命中任何断点）。");
+            }
             return lastResult.Success ? 0 : 1;
         }
 
         PrintPause(session.Current!);
-        while (running)
+        while (session.IsPaused)
         {
             Console.Write("(dbg) ");
             var input = Console.ReadLine();
@@ -316,19 +317,12 @@ public static class Program
                 case "continue":
                 case "c":
                     lastResult = session.Continue();
-                    if (session.IsPaused)
-                    {
-                        PrintPause(session.Current!);
-                    }
-                    else
-                    {
-                        running = false;
-                    }
-
+                    PrintPauseIfPaused(session);
                     break;
 
                 case "step":
                 case "s":
+                    session.StepIn();
                     lastResult = vm.Resume();
                     PrintPauseIfPaused(session);
                     break;
@@ -380,23 +374,17 @@ public static class Program
 
                 case "quit":
                 case "q":
-                    running = false;
-                    break;
+                    return 0;
 
                 default:
-                    Console.WriteLine("未知命令：'use local var " + input + "'");
+                    Console.WriteLine("未知命令：'" + input + "'");
                     Console.WriteLine("可用：continue(c) / step(s) / next(n) / out(o) / vars / statics / bt / break / quit(q)");
                     break;
-            }
-
-            if (!running)
-            {
-                break;
             }
         }
 
         PrintDiagnostics(lastResult.Diagnostics);
-        return lastResult.Success || lastResult.Diagnostics.Count == 0 ? 0 : 1;
+        return lastResult.Success ? 0 : 1;
     }
 
     private static void PrintPauseIfPaused(DebugSession session)

@@ -5,7 +5,7 @@ namespace MiniCLR.Vm;
 /// <summary>虚拟机执行选项。</summary>
 public sealed record VirtualMachineOptions
 {
-    /// <summary>求值栈最大槽位数（默认 256K 槽 = 1MB）。</summary>
+    /// <summary>求值栈按需增长，最多使用指定槽位数（默认 256K 槽 = 1MB）。</summary>
     public int MaxStackSlots { get; init; } = 256 * 1024;
 
     /// <summary>调用栈最大深度（超过抛出 StackOverflowException）。</summary>
@@ -14,7 +14,7 @@ public sealed record VirtualMachineOptions
     /// <summary>最多执行多少条指令（0 表示不限制）。</summary>
     public long MaxInstructions { get; init; }
 
-    /// <summary>GC 自动触发的堆高水位（槽位）。</summary>
+    /// <summary>自动 GC 的初始和最低堆高水位阈值（槽位）；回收后根据当前堆高水位调整。</summary>
     public int GcThresholdSlots { get; init; } = 64 * 1024;
 
     /// <summary>标准输出。</summary>
@@ -33,7 +33,7 @@ public enum DebugHookResult
     /// <summary>在本指令执行前暂停；恢复时重新执行本指令（断点）。</summary>
     PauseBefore,
 
-    /// <summary>在本指令执行前暂停；恢复时直接执行本指令（单步「已前进」）。</summary>
+    /// <summary>先执行本指令，再暂停解释循环。</summary>
     PauseAfter,
 }
 
@@ -94,6 +94,9 @@ public sealed class ExecutableImage
 
     /// <summary>string 类型索引。</summary>
     public int StringTypeIndex { get; init; } = -1;
+
+    /// <summary>string[] 类型索引，用于字符串拆分的结果数组。</summary>
+    public int StringArrayTypeIndex { get; init; } = -1;
 
     /// <summary>类型名 → 静态初始化器方法索引。</summary>
     public IReadOnlyDictionary<string, int> StaticInitializers { get; init; } = new Dictionary<string, int>();

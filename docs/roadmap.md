@@ -11,7 +11,7 @@
 | 4 | 中间表示 / 字节码生成 | ✅ 完成 |
 | 5 | 栈式虚拟机 | ✅ 完成 |
 | 6 | 运行时对象模型与堆布局 | ✅ 完成 |
-| 7 | Mark-Sweep 垃圾回收 | ✅ 完成 |
+| 7 | 标记压缩垃圾回收 | ✅ 完成 |
 | 8 | 异常处理与标准库 | ✅ 完成 |
 | 9 | 调试器与工具链 | ✅ 完成 |
 
@@ -27,7 +27,7 @@
 - 支持行注释、块注释（含未闭合诊断）、字符串转义、字符字面量、浮点与整数。
 - 每个 token 携带 `SourceSpan(Start, Length, Line, Column)`，行列从 1 开始。
 
-**验证**：`tests/MiniCLR.Tests/LexerTests.cs`（9 个用例）。
+**验证**：`tests/MiniCLR.Tests/LexerTests.cs`。
 
 ---
 
@@ -41,7 +41,7 @@
 - 错误恢复：语法错误后跳到同步点继续，让一次编译报告多个问题。
 - 构造函数的两种写法都支持：`Ctor(...) { }` 与 `Ctor(...) : base(...) { }`。
 
-**验证**：`tests/MiniCLR.Tests/ParserTests.cs`（10 个用例）。
+**验证**：`tests/MiniCLR.Tests/ParserTests.cs`。
 
 ---
 
@@ -59,7 +59,7 @@
 **关键设计**：槽位在语义阶段一次性分配完毕（this=0，参数紧随，局部变量在后），
 运行时只需 `SlotBase + slot` 即可寻址。
 
-**验证**：`tests/MiniCLR.Tests/SemanticTests.cs`（15 个用例）。
+**验证**：`tests/MiniCLR.Tests/SemanticTests.cs`。
 
 ---
 
@@ -75,7 +75,7 @@
 - 字符串拼接折叠为 `StringFormat` 指令。
 - 空方法体补终止指令，避免 `Pc` 越界。
 
-**验证**：`tests/MiniCLR.Tests/BytecodeTests.cs`（12 个用例）检查终止指令、分支目标、
+**验证**：`tests/MiniCLR.Tests/BytecodeTests.cs` 检查终止指令、分支目标、
 槽位数、虚调用使用 `CallSlot` 等不变量。
 
 ---
@@ -91,7 +91,7 @@
 - 内建方法（`Intrinsic`）不进入新帧，由宿主直接执行。
 - 支持指令数上限、调用深度上限、执行轨迹输出。
 
-**验证**：`tests/MiniCLR.Tests/VirtualMachineTests.cs`（29 个用例）。
+**验证**：`tests/MiniCLR.Tests/VirtualMachineTests.cs`。
 
 ---
 
@@ -109,16 +109,15 @@
 
 ---
 
-## 阶段 7：Mark-Sweep 垃圾回收
+## 阶段 7：标记压缩垃圾回收
 
 **目标**：自动回收不可达对象，且不破坏存活对象。
 
 **实现**：`src/MiniCLR.Runtime/MarkSweepCollector.cs`。
 
-- 标记：从求值栈、调用栈帧、静态字段、挂起异常出发，按类型布局精确扫描引用。
-- 清除：未标记对象清零，写入死亡标记（`DeadTypeMarker`，因为类型索引 0 是合法值），
-  删除对象表项，从堆顶收缩连续空洞。
-- 自动触发：堆高水位超过阈值时回收，回收后阈值上调为存活大小的两倍以上。
+- 标记阶段保守扫描栈和静态区的根，按类型布局扫描对象与数组内部的引用。
+- 压缩阶段将存活对象搬到连续槽位、更新句柄映射，释放死对象占用的堆空间和宿主字符串。
+- 自动回收在分配结果已进入栈或调用帧后检查堆高水位。
 
 **验证**：GC 单元测试 + `VmCollectsGarbageDuringExecution`（验证自动回收确实发生）。
 
@@ -130,8 +129,8 @@
 
 **实现**：`CodeGenerator.EmitTry`、`VirtualMachine.ThrowException`、`BuiltInLibrary.cs`。
 
-- 异常处理表 `ExceptionClause`（区间 + handler 偏移）。
-- 抛出时自内向外查找 handler；无 handler 则清空调用栈并转成用户诊断。
+- 异常处理表 `ExceptionClause` 记录保护区间和 `catch` 或 `finally` 的处理区间。
+- `Leave` 处理正常或提前退出，抛出异常时按调用栈向外展开。两条路径均由 `EndFinally` 恢复挂起操作。
 - `exception` 类型带 `Message`；`string` 提供 12 个常用方法，由虚拟机内联执行。
 
 **验证**：`TryCatchHandlesIndexOutOfRange`、`TryCatchHandlesDivideByZero`、
@@ -145,47 +144,22 @@
 
 **实现**：`src/MiniCLR.Debugger/DebugSession.cs`、`src/MiniCLR.Cli/Program.cs`。
 
-- 虚拟机提供 `SetDebugHook`，返回 `DebugHookResult` 区分「断点暂停（重执行本指令）」
-  与「单步暂停（直接执行本指令）」。暂停时回退 `Pc`，保证恢复后不丢指令。
+- 调试会话在指令执行前暂停。恢复时先执行暂停位置的指令，再判断下一次停止的位置。
 - 调试器维护断点表、暂停历史、单步深度，并可读取当前帧变量与静态字段。
 - CLI 子命令：`run` / `compile` / `dump` / `trace` / `debug`。
 
-**验证**：`tests/MiniCLR.Tests/DebuggerTests.cs`（11 个用例）。
+**验证**：`tests/MiniCLR.Tests/DebuggerTests.cs`。
 
 ---
 
 ## 测试与度量
 
-> 已知但未修复的缺陷见 [known-issues.md](known-issues.md)。测试全绿**不代表**没有缺陷——
-> 现有 GC 测试没有覆盖「多轮回收 + 特定栈布局」的组合。
-
-```
-Passed: 112, Failed: 0, Skipped: 0, Total: 112
-```
-
-测试分布：
-
-| 测试文件 | 用例数 | 覆盖 |
-| --- | --- | --- |
-| `LexerTests` | 8 | 词法 |
-| `ParserTests` | 10 | 语法与错误恢复 |
-| `SemanticTests` | 14 | 类型检查、作用域、诊断码 |
-| `BytecodeTests` | 10 | 指令流不变量 |
-| `VirtualMachineTests` | 25 | 端到端语义 |
-| `GarbageCollectorTests` | 8 | GC |
-| `DebuggerTests` | 11 | 调试 |
-| `RegressionTests` | 18 | 已修复缺陷回归 |
-| `SampleTests` | 8 | 示例程序 |
-| **合计** | **112** | |
-
-运行方式：
+已知限制和回归用例见 [known-issues.md](known-issues.md)。
 
 ```powershell
-pwsh ./run-tests.ps1              # 构建 + 全量测试
-pwsh ./run-tests.ps1 -Filter Gc   # 只跑名字含 Gc 的用例
+pwsh ./run-tests.ps1
+pwsh ./run-tests.ps1 -Filter GarbageCollectorTests
+pwsh ./run-tests.ps1 -NoBuild -Filter BenchmarkInterpretedLoop -Diagnose
 ```
 
-> 说明：本机沙箱禁止 `Process.EnableRaisingEvents`，VSTest 的 `testhost` 无法启动，
-> 因此仓库自带 `tools/MiniCLR.TestRunner`（进程内 NUnit 运行器）。`run-tests.ps1`
-> 会逐个构建工程——`dotnet build MiniCLR.sln` 在受限环境会在
-> `ValidateSolutionConfiguration` 阶段静默失败（报 0 错误但退出码为 1）。
+脚本优先构建解决方案，遇到构建失败时逐个构建工程，然后通过进程内 NUnit 运行器执行测试。

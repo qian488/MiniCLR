@@ -190,6 +190,9 @@ public sealed record ParameterDeclaration : AstNode
 
     /// <summary>参数类型。</summary>
     public TypeReference Type { get; init; } = new();
+
+    /// <summary>是否为 params 可变参数（必须是最后一个数组参数）。</summary>
+    public bool IsParams { get; init; }
 }
 
 // ---------------------------------------------------------------- 语句 ----------------------------------------------------------------
@@ -240,6 +243,29 @@ public sealed record IfStatement : Statement
 
     /// <summary>可选的 else 分支。</summary>
     public Statement? Else { get; init; }
+}
+
+/// <summary>switch 的一个 case 分支：<c>case 常量: 语句...</c>。</summary>
+public sealed record SwitchCase
+{
+    /// <summary>case 标签常量表达式（default 为 null）。</summary>
+    public Expression? Label { get; init; }
+
+    /// <summary>是否为 default 分支。</summary>
+    public bool IsDefault { get; init; }
+
+    /// <summary>分支内语句。</summary>
+    public IReadOnlyList<Statement> Statements { get; init; } = Array.Empty<Statement>();
+}
+
+/// <summary>switch 语句：判别式与若干 case / default 分支。</summary>
+public sealed record SwitchStatement : Statement
+{
+    /// <summary>判别式（与 case 标签比较）。</summary>
+    public Expression Value { get; init; } = new NullLiteralExpression();
+
+    /// <summary>所有 case / default 分支。</summary>
+    public IReadOnlyList<SwitchCase> Cases { get; init; } = Array.Empty<SwitchCase>();
 }
 
 /// <summary>while 循环。</summary>

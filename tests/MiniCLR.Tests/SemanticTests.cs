@@ -100,6 +100,61 @@ public class SemanticTests
         Assert.That(codes, Does.Contain(DiagnosticCodes.MissingInterfaceImplementation));
     }
 
+    [TestCase("class A extends B { } class B extends A { }")]
+    [TestCase("interface A extends A { }")]
+    [TestCase("interface A extends B { } interface B extends C { } interface C extends A { }")]
+    public void RejectsInheritanceCycles(string source)
+    {
+        var diagnostics = Diagnose(source);
+        Assert.That(diagnostics.Select(d => d.Code), Does.Contain(DiagnosticCodes.DuplicateDeclaration));
+    }
+
+    [TestCase("interface I { int M(); } interface J extends I { } class C implements J { }")]
+    [TestCase("interface I { int M(float value); } class C implements I { int M(int value) { return value; } }")]
+    [TestCase("interface I { float M(); } class C implements I { int M() { return 1; } }")]
+    public void RejectsInvalidInheritedContractsAndSignatures(string source)
+    {
+        var diagnostics = Diagnose(source);
+        Assert.That(diagnostics.Select(d => d.Code), Does.Contain(DiagnosticCodes.MissingInterfaceImplementation));
+    }
+
+    [Test]
+    public void RejectsAssignmentBetweenArraysOfDifferentElementTypes()
+    {
+        var diagnostics = Diagnose("int[] values = new float[1];");
+        Assert.That(diagnostics.Select(d => d.Code), Does.Contain(DiagnosticCodes.TypeMismatch));
+    }
+
+    [Test]
+    public void ReportsMissingRequiredArgumentsBeforeParamsArray()
+    {
+        var diagnostics = Diagnose("class C { static void M(int value, params int[] more) { } static void F() { M(); } }");
+        Assert.That(diagnostics.Select(d => d.Code), Does.Contain(DiagnosticCodes.WrongArgumentCount));
+    }
+
+    [TestCase("while (true) { try { } finally { break; } }")]
+    [TestCase("while (true) { try { } finally { continue; } }")]
+    [TestCase("class C { void M() { try { } finally { return; } } }")]
+    public void RejectsControlFlowLeavingFinally(string source)
+    {
+        var diagnostics = Diagnose(source);
+        Assert.That(diagnostics.Select(d => d.Code), Does.Contain(DiagnosticCodes.ControlFlowViolation));
+    }
+
+    [Test]
+    public void AcceptsReturnInTryAndLoopsContainedInFinally()
+    {
+        var diagnostics = Diagnose("""
+            class C {
+                int M() {
+                    try { return 1; }
+                    finally { for (int i = 0; i < 2; i++) { if (i == 0) continue; break; } }
+                }
+            }
+            """);
+        Assert.That(diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error), Is.Empty);
+    }
+
     [Test]
     public void RejectsCatchVariableOfNonExceptionType()
     {
