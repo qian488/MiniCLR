@@ -90,7 +90,14 @@ public sealed class TypeSymbol
             return true;
         }
 
-        if (IsEnum || value.IsEnum || IsStruct || value.IsStruct) return false;
+        if (value.IsStruct)
+        {
+            return Kind == TypeKind.Reference && Name == Object.Name ||
+                ClassInfo is { IsInterface: true } targetInterface && value.ClassInfo is { } structType &&
+                ClassHierarchy.IsDerivedFromOrImplements(structType, targetInterface);
+        }
+
+        if (IsEnum || value.IsEnum || IsStruct) return false;
 
         if (ReferenceEquals(value, Null))
         {

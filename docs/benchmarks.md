@@ -73,6 +73,7 @@ dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --help
 | --- | --- | --- | --- |
 | `int-loop` | 整数算术、循环、局部变量 | 100 万次循环累加 `sum += i % 1000` | `499500000` |
 | `scalar-method` | 标量 JIT、分支、循环、位运算 | 在静态方法中执行 100 万次条件累加，可用 `--no-jit` 对照 | `5500000` |
+| `float-method` | 浮点 JIT、双槽参数及返回值 | 在静态方法中执行 100 万次浮点累加 | `750000` |
 | `fib-recursion` | 静态方法调用、递归、调用栈 | 朴素递归 `Fib(24)`，约 15 万次方法调用 | `46368` |
 | `array-walk` | 数组分配、下标读写、`foreach` | 分配 `int[50000]` 写入后遍历求和 | `2398830` |
 | `object-alloc` | 类实例分配、构造函数、实例方法 | 分配 5000 个含 2 字段的对象并调用 `Sum()` | `370000` |

@@ -39,6 +39,13 @@ public sealed class MethodSymbol
     /// <summary>返回类型。</summary>
     public TypeSymbol ReturnType { get; }
 
+    public TypeSymbol? QueryElementType { get; internal set; }
+
+    internal TypeSymbol? AsyncResultType { get; init; }
+    internal TypeSymbol BodyReturnType => AsyncResultType ?? ReturnType;
+    public bool IsAsync => AsyncResultType is not null;
+    public int AsyncResultSlotCount => AsyncResultType?.SlotCount ?? 0;
+
     /// <summary>参数列表（不含隐式的 this）。</summary>
     public IReadOnlyList<ParameterSymbol> Parameters { get; internal set; } = Array.Empty<ParameterSymbol>();
 
@@ -55,11 +62,26 @@ public sealed class MethodSymbol
 
     internal MethodDeclaration? GenericDeclaration { get; init; }
 
+    internal string? GenericSignatureKey { get; init; }
+    internal string? GenericReturnSignature { get; init; }
+    internal IReadOnlyList<string> GenericConstraintSignatures { get; init; } = Array.Empty<string>();
+    internal MethodSymbol? OverriddenMethod { get; set; }
+    internal MethodSymbol? ClosedGenericDefinition { get; init; }
+
+    internal MethodSymbol GenericConstraintSource => GenericConstraints.Count == 0 && OverriddenMethod is { } parent
+        ? parent.GenericConstraintSource
+        : this;
+
+    internal MethodSymbol VirtualDefinition => OverriddenMethod?.VirtualDefinition ?? this;
+
     /// <summary>是否为静态方法。</summary>
     public bool IsStatic { get; }
 
     /// <summary>实例接收者的槽宽，结构体接收者内联保存。</summary>
-    public int ReceiverSlotCount => IsStatic ? 0 : DeclaringType.IsStruct ? DeclaringType.Type.SlotCount : 1;
+    public int ReceiverSlotCount => IsStatic ? 0 : HasManagedReceiver ? 2 : DeclaringType.IsStruct ? DeclaringType.Type.SlotCount : 1;
+
+    /// <summary>普通结构体实例方法通过托管位置访问接收者。</summary>
+    public bool HasManagedReceiver => !IsStatic && DeclaringType.IsStruct && !IsConstructor;
 
     /// <summary>是否为构造函数。</summary>
     public bool IsConstructor => Name == ConstructorName;
@@ -116,7 +138,7 @@ public sealed class MethodSymbol
     public int ParameterCount => Parameters.Count;
 
     /// <summary>用于同一类型内区分重载的方法签名键。</summary>
-    public string SignatureKey => Name + "/" + string.Join(",", Parameters.Select(parameter => parameter.Type.Name));
+    public string SignatureKey => GenericSignatureKey ?? Name + "/" + string.Join(",", Parameters.Select(parameter => parameter.SignatureName));
 
     /// <summary>params 参数（最后一个参数且带 params 修饰符）；没有时为 <c>null</c>。</summary>
     public ParameterSymbol? ParamsParameter =>
@@ -140,12 +162,14 @@ public sealed class MethodSymbol
 /// <summary>参数元数据。</summary>
 public sealed class ParameterSymbol
 {
-    internal ParameterSymbol(string name, TypeSymbol type, SourceSpan span, bool isParams = false)
+    internal ParameterSymbol(string name, TypeSymbol type, SourceSpan span, bool isParams = false,
+        ParameterPassingMode passingMode = ParameterPassingMode.Value)
     {
         Name = name;
         Type = type;
         Span = span;
         IsParams = isParams;
+        PassingMode = passingMode;
     }
 
     /// <summary>参数名。</summary>
@@ -156,6 +180,14 @@ public sealed class ParameterSymbol
 
     /// <summary>是否为 params 可变参数（必须是最后一个参数且类型为数组）。</summary>
     public bool IsParams { get; }
+
+    public ParameterPassingMode PassingMode { get; }
+
+    public bool IsByReference => PassingMode != ParameterPassingMode.Value;
+
+    public int SlotCount => IsByReference ? 2 : Type.SlotCount;
+
+    internal string SignatureName => IsByReference ? "&" + Type.Name : Type.Name;
 
     /// <summary>源码位置。</summary>
     public SourceSpan Span { get; }
@@ -295,6 +327,8 @@ public sealed class InterfaceMethodSymbol
     /// <summary>在接口虚方法表中的槽位。</summary>
     public int VirtualSlot { get; internal set; } = -1;
 
+    internal MethodSymbol? GenericDefinition { get; init; }
+
     /// <inheritdoc />
     public override string ToString() => DeclaringInterface.Name + "." + Name;
 }
@@ -318,6 +352,9 @@ public enum ClassKind
 
     /// <summary>exception 的内建实现。</summary>
     Exception,
+
+    /// <summary>内建异步任务。</summary>
+    Task,
 }
 
 /// <summary>类型元数据（类与接口共用）。</summary>
@@ -345,6 +382,8 @@ public sealed class ClassInfo
     public bool IsStruct => Kind == ClassKind.Struct;
     public IReadOnlyList<int> ValueReferenceSlots { get; internal set; } = Array.Empty<int>();
     public bool IsDelegate => Kind == ClassKind.Delegate;
+    public bool IsTask => Kind == ClassKind.Task;
+    public TypeSymbol TaskResultType => TypeBindings.GetValueOrDefault("T") ?? TypeSymbol.Void;
 
     public MethodSymbol? DelegateSignature { get; internal set; }
     public IReadOnlyDictionary<string, int> EnumValues { get; internal set; } = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -389,6 +428,16 @@ public sealed class ClassInfo
     /// <summary>已验证的接口槽位与其实现方法。</summary>
     public IReadOnlyDictionary<int, MethodSymbol>? InterfaceImplementations { get; internal set; }
 
+    internal IReadOnlyDictionary<MethodSymbol, MethodSymbol>? GenericInterfaceImplementations { get; set; }
+
+    /// <summary>按闭合泛型调用分派的虚方法槽。</summary>
+    public IReadOnlyDictionary<int, MethodSymbol>? GenericVirtualImplementations => _genericVirtualImplementations;
+
+    private Dictionary<int, MethodSymbol>? _genericVirtualImplementations;
+
+    internal void BindGenericVirtualSlot(int slot, MethodSymbol method) =>
+        (_genericVirtualImplementations ??= new Dictionary<int, MethodSymbol>()).Add(slot, method);
+
     /// <summary>实例数据槽数（对象头之后）。</summary>
     public int InstanceSlotCount { get; internal set; }
 
@@ -411,7 +460,7 @@ public sealed class ClassInfo
     public IReadOnlyList<ClassInfo> AllInterfaces { get; internal set; } = Array.Empty<ClassInfo>();
 
     /// <summary>是否为内建类型（string / exception）。</summary>
-    public bool IsBuiltIn => Kind is ClassKind.String or ClassKind.Exception;
+    public bool IsBuiltIn => Kind is ClassKind.String or ClassKind.Exception or ClassKind.Task;
 
     /// <summary>源码位置。</summary>
     public SourceSpan Span { get; internal set; }

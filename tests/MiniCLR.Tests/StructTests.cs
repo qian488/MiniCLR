@@ -6,6 +6,233 @@ namespace MiniCLR.Tests;
 public sealed class StructTests
 {
     [Test]
+    public void StructInstanceMethodsAndPropertiesMutateOriginalStorage()
+    {
+        var output = TestHost.Run("""
+            struct Counter {
+                int amount;
+                int Value { get { return amount; } set { amount = value; } }
+                int Scale { get; set; } = 3;
+                void Add(int n) { Value += n * Scale; }
+                int AddAndRead(int n) { Add(n); return Value; }
+            }
+            struct Packet { Counter counter; }
+            class Holder { Packet packet; }
+            Holder holder = new Holder();
+            holder.packet.counter = new Counter();
+            holder.packet.counter.Value = 4;
+            Counter copy = holder.packet.counter;
+            copy.Add(2);
+            Packet[] data = new Packet[1];
+            data[0] = holder.packet;
+            int Find() { print("i"); return 0; }
+            print(holder.packet.counter.Value, ",", copy.Value, ",");
+            print(data[Find()].counter.Value++, ",");
+            print(data[Find()].counter.AddAndRead(2), ",", data[0].counter.Value);
+            """);
+        Assert.That(output, Is.EqualTo("4,10,i4,i11,11"));
+    }
+
+    [Test]
+    public void StructObjectInitializerCallsExplicitSetterInSourceOrder()
+    {
+        var output = TestHost.Run("""
+            struct Counter {
+                int value;
+                int Factor { get; set; } = 2;
+                int Amount { get { return value; } set { this.value = value * Factor; } }
+            }
+            Counter c = new Counter() { Factor = 3, Amount = 5 };
+            print(c.Amount);
+            """);
+        Assert.That(output, Is.EqualTo("15"));
+    }
+
+    [Test]
+    public void StructMutationsRemainVisibleWhenMethodThrowsDuringCollection()
+    {
+        var output = TestHost.Run("""
+            struct Item {
+                string Text { get; set; }
+                void Change(string text) {
+                    Text = text;
+                    text = null;
+                    for (int i = 0; i < 3000; i++) { int[] discard = new int[100]; }
+                    throw new exception("failure");
+                }
+            }
+            class Holder { Item item; }
+            Holder holder = new Holder();
+            try { holder.item.Change("survives"); }
+            catch (exception e) { print(e.Message, ":", holder.item.Text); }
+            """);
+        Assert.That(output, Is.EqualTo("failure:survives"));
+    }
+
+    [Test]
+    public void ManagedReceiverKeepsTemporaryHeapOwnerAliveThroughCollection()
+    {
+        var output = TestHost.Run("""
+            struct Item {
+                string text;
+                string Read() {
+                    for (int i = 0; i < 3000; i++) { int[] discard = new int[100]; }
+                    return text;
+                }
+            }
+            class Holder { Item item; }
+            Holder Make() {
+                Holder holder = new Holder();
+                holder.item.text = "root";
+                return holder;
+            }
+            print(Make().item.Read());
+            """);
+        Assert.That(output, Is.EqualTo("root"));
+    }
+
+    [Test]
+    public void RefAndOutArgumentsAliasLocalFieldAndArrayLocations()
+    {
+        var output = TestHost.Run("""
+            struct Pair { int number; string text; }
+            class Holder { Pair pair; }
+            void Change(ref int first, ref int alias, out string text) {
+                first = 4;
+                alias += 3;
+                text = "out";
+            }
+            void Forward(ref int number, out string text) { Change(ref number, ref number, out text); }
+            Holder holder = new Holder();
+            Pair[] values = new Pair[1];
+            int Find() { print("i"); return 0; }
+            string local;
+            Forward(ref holder.pair.number, out local);
+            Forward(ref values[Find()].number, out values[Find()].text);
+            print(holder.pair.number, local, values[0].number, values[0].text);
+            """);
+        Assert.That(output, Is.EqualTo("ii7out7out"));
+    }
+
+    [Test]
+    public void OutAssignmentTracksStructFieldsAndFinallyOnNormalReturns()
+    {
+        var output = TestHost.Run("""
+            struct Pair { int number; string text; }
+            void Write(out Pair pair, bool flag) {
+                pair.number = 7;
+                try { if (flag) { return; } }
+                finally { pair.text = "done"; }
+            }
+            Pair result;
+            Write(out result, true);
+            print(result.number, result.text);
+            """);
+        Assert.That(output, Is.EqualTo("7done"));
+    }
+
+    [Test]
+    public void OutVariablesSupportExplicitTypesAndInference()
+    {
+        var output = TestHost.Run("""
+            void Write<T>(T input, out T output) { output = input; }
+            bool TryWrite(out int value) { value = 5; return true; }
+            void Conditional(bool enabled, out int value) {
+                if (enabled && TryWrite(out value)) { print(value); }
+                else { value = 3; }
+            }
+            Write("typed", out string message);
+            Write(7, out var number);
+            Conditional(true, out var result);
+            print(message, number, result);
+            """);
+        Assert.That(output, Is.EqualTo("5typed75"));
+    }
+
+    [Test]
+    public void RefAndOutAreForwardedThroughDelegatesAndExplicitlyTypedLambdas()
+    {
+        var output = TestHost.Run("""
+            delegate void Update(ref int count, out string name);
+            void First(ref int count, out string name) { count++; name = "first"; }
+            Update callback = First;
+            callback += (ref int count, out string name) => { count += 2; name = "last"; };
+            int count = 4;
+            callback(ref count, out var name);
+            print(count, name);
+            """);
+        Assert.That(output, Is.EqualTo("7last"));
+    }
+
+    [TestCase("void Write(out int value) { }")]
+    [TestCase("void Write(out int value, bool flag) { if (flag) { value = 1; } }")]
+    [TestCase("void Write(out int value) { print(value); value = 1; }")]
+    [TestCase("void Write(ref int value) { } int number; Write(out number);")]
+    [TestCase("void Write(ref float value) { } int number; Write(ref number);")]
+    [TestCase("void Write(ref int value) { } Write(ref 1);")]
+    public void InvalidReferenceArgumentsAndOutControlFlowAreDiagnosed(string source)
+    {
+        Assert.That(Compiler.Compile(source).Value, Is.Null);
+    }
+
+    [Test]
+    public void BoxedStructInterfaceCallsMutateOnlyTheBoxedCopy()
+    {
+        var output = TestHost.Run("""
+            interface ICounter { int Value { get; set; } void Add(int n); }
+            struct Counter implements ICounter {
+                int Value { get; set; }
+                string text;
+                void Add(int n) { Value += n; }
+            }
+            Counter source;
+            source.Value = 1;
+            source.text = "boxed";
+            ICounter contract = source;
+            source.text = null;
+            contract.Add(2);
+            contract.Value++;
+            object value = contract;
+            for (int i = 0; i < 3000; i++) { int[] discard = new int[100]; }
+            Counter copy = (Counter)value;
+            copy.Value += 10;
+            print(source.Value, contract.Value, copy.Value, copy.text, value is Counter);
+            """);
+        Assert.That(output, Is.EqualTo("1414boxedtrue"));
+    }
+
+    [Test]
+    public void StructMethodGroupDelegateRetainsCopiedReceiver()
+    {
+        var output = TestHost.Run("""
+            delegate int Reader(int n);
+            struct Counter {
+                int value;
+                int Add(int n) { value += n; return value; }
+            }
+            Counter c;
+            c.value = 2;
+            Reader read = c.Add;
+            c.value = 10;
+            print(read(3), read(2), c.value);
+            """);
+        Assert.That(output, Is.EqualTo("5710"));
+    }
+
+    [Test]
+    public void UnboxingAnUnrelatedStructThrowsACatchableException()
+    {
+        var output = TestHost.Run("""
+            struct A { int number; }
+            struct B { int number; }
+            A source;
+            object boxed = source;
+            try { B value = (B)boxed; }
+            catch (exception e) { print("invalid"); }
+            """);
+        Assert.That(output, Is.EqualTo("invalid"));
+    }
+    [Test]
     public void ClosedGenericStructsKeepIndependentLayoutsAndReferences()
     {
         var output = TestHost.Run("""
@@ -312,7 +539,7 @@ public sealed class StructTests
     [TestCase("struct A<T> { A<T> value; } A<int> a;")]
     [TestCase("struct A { int x = \"incorrect type\"; }")]
     [TestCase("struct A { int x = n; A(int n) { } }")]
-    [TestCase("struct A { int F() { return 1; } }")]
+    [TestCase("struct A { virtual int F() { return 1; } }")]
     [TestCase("struct A { static int F() { return 1; } static int F { get; set; } }")]
     [TestCase("struct A { static int F { get; set; } static int F { get; set; } }")]
     [TestCase("struct A { int x; A(int n) : base() { x = n; } }")]
@@ -321,7 +548,7 @@ public sealed class StructTests
     [TestCase("struct A { int x; } A a; print(a);")]
     [TestCase("struct A { int x; } A a; print(a,1);")]
     [TestCase("struct A { int x; } A a; print((string)a);")]
-    [TestCase("struct A { int x; } A a; object o = a;")]
+    [TestCase("interface I { void Work(); } struct A implements I { int x; }")]
     public void InvalidValueStructDeclarationsAreDiagnosed(string source)
     {
         Assert.That(Compiler.Compile(source).Value, Is.Null);

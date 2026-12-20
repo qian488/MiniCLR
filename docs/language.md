@@ -328,9 +328,9 @@ Box<Box<int>> nested = new Box<Box<int>>(new Box<int>(5));
   出现的类型实参（如 `T[]`、`Box<Box<int>>`、`Node<T> next`）。
 - 实现方式是**编译期单态化**：每个不同的类型实参组合生成一个独立的具体类型
   （名字形如 `Box<int>`），走完整的声明、字段布局、方法绑定与字节码生成流程，
-  运行时不需要泛型元数据。
+  虚调用和接口调用按实际接收者分派到对应闭合特化。
 - 模板本身不产生可执行类型；缺少类型实参报 `MC2003`，实参个数与模板不匹配报 `MC2005`。
-- 泛型接口可由具体类实现，普通泛型方法可指定实参或从调用参数推断类型参数。
+- 泛型方法可指定实参或从调用参数推断类型参数，可作为类的虚方法、重写方法或接口成员。重写沿用基方法的泛型约束。
 - 类和方法支持 `where T : class`、`where T : struct`、基类或接口类型约束及 `new()` 约束。
 - 泛型结构体、接口和委托也按类型实参生成具体类型。
 - 泛型接口可使用 `out` 声明协变和 `in` 声明逆变，例如 `interface IRead<out T> { T Read(); }`。变异转换适用于引用类型实参，并用于接口成员调用和运行时 `is`、`as` 与显式转换。精确接口优先，多条兼容路径按声明顺序选择。
@@ -367,7 +367,9 @@ print(first.x); // 2
 显式构造函数按重载规则选择，字段声明初始化器按声明顺序在构造函数体前执行，`{ x = 2 }` 这样的字段赋值在构造函数返回后执行。
 没有显式构造函数时，`new Point()` 会运行字段声明初始化器，也可使用位置参数按声明顺序提供全部字段。
 未初始化的局部变量、数组元素，以及只声明有参构造函数时的 `new Point()`，使用字段零值。
-结构体可声明静态字段、方法和属性。初次访问静态成员或执行显式构造函数时，虚拟机按声明顺序初始化静态字段和自动属性。
+结构体可声明静态字段、实例与静态方法、自动与自定义属性，并可实现接口。对局部变量、字段或数组元素调用实例方法时，`this` 指向实际存储。
+临时值的实例方法在副本上执行。赋给 `object` 或兼容接口时，装箱会复制结构体。随后通过接口调用可以修改盒内副本，显式拆箱再复制出值。
+初次访问静态成员或执行显式构造函数时，虚拟机按声明顺序初始化静态字段和自动属性。
 
 ## 15. 委托和 lambda
 
@@ -390,3 +392,60 @@ print(both.Invoke(5));    // 10
 泛型委托可用 `out` 和 `in` 声明引用类型实参的协变和逆变。例如 `delegate R Mapper<in T, out R>(T value);`
 允许接受更宽输入或返回更窄结果的闭合委托赋给兼容类型，运行时转换使用相同规则。
 所有实现范围以 [known-issues.md](known-issues.md) 为准。
+
+## 16. 引用参数
+
+```csharp
+void Update(ref int number, out int doubled) {
+    number += 1;
+    doubled = number * 2;
+}
+
+int value = 4;
+int result;
+Update(ref value, out result);
+print(value, ",", result); // 5,10
+```
+
+调用处写出对应的 `ref` 或 `out`，变量类型须与形参一致。可传递可写局部变量、字段、数组元素或转发已有引用参数。
+`out` 可在调用处声明具名变量，例如 `Update(ref value, out var result)`，类型由形参推断。
+写入直接更新原位置，同一位置传给多个参数时共享修改。`out` 参数须在读取前和正常返回前完成赋值。
+
+## 17. 异步任务
+
+```csharp
+async Task<int> Compute(int input) {
+    await Task.Yield();
+    return input * 2;
+}
+
+Task<int> pending = Compute(21);
+print(await pending); // 42
+```
+
+异步调用先执行到完成或第一个未完成的 `await`。`Task.Yield()` 将剩余执行交给 VM 的 FIFO 调度队列。
+任务结束后，等待处取得返回值或接收异常。挂起跨越 `try`、`catch` 和 `finally` 时，虚拟机保留异常展开与局部变量状态。
+可在顶层语句、异步方法和异步 lambda 中使用 `await`。接口可声明返回任务的方法，并由异步方法实现。
+`async` 方法可声明在类上、顶层或作为结构体静态方法，形参按值传递。
+
+## 18. 查询表达式
+
+```csharp
+int[] values = new int[3];
+values[0] = 4;
+values[1] = 1;
+values[2] = 3;
+
+var query = from value in values
+            where value > 1
+            let doubled = value * 2
+            orderby doubled descending
+            select doubled;
+
+foreach (var value in query) print(value, " "); // 8 6
+```
+
+查询可使用重复的 `from`、过滤 `where`、投影 `select`、值绑定 `let`、等值 `join`、分组 `group ... by`、
+多键稳定排序 `orderby`，以及 `into` 继续子句。`join ... into` 产生匹配项数组，`group ... by` 产生带 `Key` 和 `Values` 的可遍历分组。
+首个源在创建查询时求值，其余查询逻辑在 `foreach` 或 `ToArray()` 时执行。每次枚举取得独立游标，`break` 会停止后续元素求值。
+排序、分组和连接按操作需要缓冲输入。连接键使用共同类型，忽略内侧空引用键。字符串键按序数比较。

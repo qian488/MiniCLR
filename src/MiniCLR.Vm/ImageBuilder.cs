@@ -11,6 +11,8 @@ namespace MiniCLR.Vm;
 /// </summary>
 public static class ImageBuilder
 {
+    internal const int QueryCursorHeaderSlots = 2;
+
     /// <summary>构建可执行映像。</summary>
     public static ExecutableImage Build(CompiledProgram program)
     {
@@ -26,11 +28,17 @@ public static class ImageBuilder
                 Name = symbol.QualifiedName,
                 Instructions = body is not null ? body.Instructions.ToArray() : new[] { new Instruction(OpCode.Ret, 0, 0) },
                 ReturnSlotCount = symbol.ReturnType.IsVoid ? 0 : symbol.ReturnType.SlotCount,
+                AsyncTaskTypeIndex = symbol.IsAsync ? program.Image.GetTypeInfoIndex(symbol.ReturnType) : -1,
+                AsyncResultSlotCount = symbol.AsyncResultSlotCount,
                 ReturnTypeName = symbol.ReturnType.Name,
+                QueryElementSlotCount = symbol.QueryElementType?.SlotCount ?? 0,
+                QueryElementReferences = symbol.QueryElementType?.ReferenceSlotOffsets ?? Array.Empty<int>(),
                 IsStatic = symbol.IsStatic,
                 InstanceReceiverSlotCount = symbol.ReceiverSlotCount,
                 IsValueConstructor = symbol.IsConstructor && symbol.DeclaringType.IsStruct,
-                ParameterSlotCounts = symbol.Parameters.Select(p => p.Type.SlotCount).ToArray(),
+                HasManagedReceiver = symbol.HasManagedReceiver,
+                ParameterSlotCounts = symbol.Parameters.Select(parameter => parameter.SlotCount).ToArray(),
+                ParameterReferences = symbol.Parameters.Select(parameter => parameter.IsByReference).ToArray(),
                 ParameterNames = symbol.Parameters.Select(p => p.Name).ToArray(),
                 ParameterTypeNames = symbol.Parameters.Select(p => p.Type.Name).ToArray(),
                 OwnerTypeName = symbol.DeclaringType.Name,
@@ -102,12 +110,20 @@ public static class ImageBuilder
                 InstanceSlotCount = classInfo.InstanceSlotCount,
                 ReferenceSlots = classInfo.IsDelegate
                     ? [1, 2]
+                    : classInfo.IsTask
+                        ? classInfo.TaskResultType.ReferenceSlotOffsets.Select(offset => offset + 2).Prepend(1).ToArray()
                     : classInfo.InstanceFields.SelectMany(f => f.Type.ReferenceSlotOffsets.Select(offset => f.Slot + offset)).ToArray(),
+                IsTask = classInfo.IsTask,
+                TaskResultSlotCount = classInfo.IsTask ? classInfo.TaskResultType.SlotCount : 0,
+                TaskResultReferences = classInfo.IsTask ? classInfo.TaskResultType.ReferenceSlotOffsets : Array.Empty<int>(),
                 VirtualTable = new int[classInfo.HeaderSlotCount],
+                GenericVirtualTable = classInfo.GenericVirtualImplementations?.ToDictionary(
+                    implementation => implementation.Key, implementation => program.Image.IndexOf(implementation.Value)),
                 BaseTypeIndex = baseTypeInfoIndex,
                 InterfaceIndices = classInfo.AllInterfaces.Select(i => program.Image.GetTypeInfoIndex(i.Type)).ToArray(),
                 IsException = ReferenceEquals(classInfo, compilation.ExceptionType),
                 IsInterface = classInfo.IsInterface,
+                IsStruct = classInfo.IsStruct,
                 IsDelegate = classInfo.IsDelegate,
                 VariantTargets = classInfo.GenericTemplateName is { } templateName &&
                     variantGroups.TryGetValue(templateName, out var variants)
@@ -162,6 +178,21 @@ public static class ImageBuilder
             }
         }
 
+        foreach (var method in methods.Where(method => method.QueryElementSlotCount > 0))
+        {
+            var frameStart = QueryCursorHeaderSlots + method.QueryElementSlotCount;
+            method.QueryCursorTypeIndex = types.Count;
+            types.Add(new RuntimeType
+            {
+                Name = method.Name + "$cursor",
+                InstanceSlotCount = frameStart + method.TotalArgumentSlots + method.LocalSlotCount,
+                ReferenceSlots = method.QueryElementReferences.Select(slot => slot + QueryCursorHeaderSlots)
+                    .Concat(method.ReferenceSlots.Select(slot => slot + frameStart)).ToArray(),
+                VirtualTable = Array.Empty<int>(),
+                BaseTypeIndex = -1,
+            });
+        }
+
         return new ExecutableImage
         {
             Methods = methods,
@@ -211,17 +242,19 @@ public static class ImageBuilder
         var slot = method.ReceiverSlotCount;
         if (!method.IsStatic)
         {
-            slots.UnionWith(method.DeclaringType.Type.ReferenceSlotOffsets);
+            if (method.HasManagedReceiver) slots.Add(0);
+            else slots.UnionWith(method.DeclaringType.Type.ReferenceSlotOffsets);
         }
 
         foreach (var parameter in method.Parameters)
         {
-            foreach (var offset in parameter.Type.ReferenceSlotOffsets)
+            if (parameter.IsByReference) slots.Add(slot);
+            else foreach (var offset in parameter.Type.ReferenceSlotOffsets)
             {
                 slots.Add(slot + offset);
             }
 
-            slot += parameter.Type.SlotCount;
+            slot += parameter.SlotCount;
         }
 
         return slots.Order().ToArray();

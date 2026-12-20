@@ -69,6 +69,7 @@ public abstract record Declaration : AstNode
 /// <summary>类型声明（类或接口）。</summary>
 public sealed record TypeDeclaration : Declaration
 {
+    internal bool IsTask { get; init; }
     /// <summary>声明所在的命名空间，顶层类型为空。</summary>
     public string? Namespace { get; init; }
 
@@ -227,6 +228,7 @@ public sealed record PropertyDeclaration : MemberDeclaration
 /// <summary>方法声明。</summary>
 public sealed record MethodDeclaration : MemberDeclaration
 {
+    public bool IsAsync { get; init; }
     /// <summary>方法级类型参数，例如 <c>Map&lt;T&gt;(...)</c>。</summary>
     public IReadOnlyList<string> TypeParameters { get; init; } = Array.Empty<string>();
 
@@ -261,7 +263,11 @@ public sealed record ParameterDeclaration : AstNode
 
     /// <summary>是否为 <c>params</c> 可变参数（必须是最后一个参数，类型为数组）。</summary>
     public bool IsParams { get; init; }
+
+    public ParameterPassingMode PassingMode { get; init; }
 }
+
+public enum ParameterPassingMode { Value, Ref, Out }
 
 // ---------------------------------------------------------------- 语句 ----------------------------------------------------------------
 
@@ -422,6 +428,12 @@ public sealed record EmptyStatement : Statement;
 /// <summary>表达式基类。</summary>
 public abstract record Expression : AstNode
 {
+}
+
+/// <summary>等待任务完成并读取其结果。</summary>
+public sealed record AwaitExpression : Expression
+{
+    public required Expression Operand { get; init; }
 }
 
 /// <summary>整数字面量。</summary>
@@ -667,6 +679,18 @@ public sealed record CallExpression : Expression
     public IReadOnlyList<TypeReference> TypeArguments { get; init; } = Array.Empty<TypeReference>();
 }
 
+public sealed record ReferenceArgumentExpression : Expression
+{
+    public required Expression Target { get; init; }
+    public required ParameterPassingMode PassingMode { get; init; }
+}
+
+public sealed record OutVariableExpression : Expression
+{
+    public required string Name { get; init; }
+    public required TypeReference Type { get; init; }
+}
+
 /// <summary>索引访问：<c>arr[i]</c>，或字符串 <c>s[i]</c>（得到 char）。</summary>
 public sealed record IndexExpression : Expression
 {
@@ -751,11 +775,13 @@ public sealed record LambdaParameter : AstNode
 {
     public string Name { get; init; } = string.Empty;
     public TypeReference? Type { get; init; }
+    public ParameterPassingMode PassingMode { get; init; }
 }
 
 /// <summary>Lambda 表达式。</summary>
 public sealed record LambdaExpression : Expression
 {
+    public bool IsAsync { get; init; }
     public IReadOnlyList<LambdaParameter> Parameters { get; init; } = Array.Empty<LambdaParameter>();
     public Expression? ExpressionBody { get; init; }
     public BlockStatement? BlockBody { get; init; }

@@ -190,14 +190,15 @@ public sealed class DebugSession
         var method = frame.Method;
         if (!method.IsStatic)
         {
-            result.Add(Make("this", method.OwnerTypeName ?? "object", 0));
+            result.Add(Make("this", method.OwnerTypeName ?? "object", 0, method.HasManagedReceiver));
         }
 
         var slot = method.IsStatic ? 0 : method.InstanceReceiverSlotCount;
         for (var i = 0; i < method.ParameterNames.Length; i++)
         {
             var typeName = i < method.ParameterTypeNames.Length ? method.ParameterTypeNames[i] : "?";
-            result.Add(Make(method.ParameterNames[i], typeName, slot));
+            result.Add(Make(method.ParameterNames[i], typeName, slot,
+                i < method.ParameterReferences.Count && method.ParameterReferences[i]));
             slot += method.ParameterSlotCounts[i];
         }
 
@@ -213,14 +214,15 @@ public sealed class DebugSession
 
         return result;
 
-        DebugVariable Make(string name, string typeName, int slotIndex)
+        DebugVariable Make(string name, string typeName, int slotIndex, bool indirect = false)
         {
             var address = _vm.SlotAddress(frame, slotIndex);
             return new DebugVariable
             {
                 Name = name,
                 TypeName = typeName,
-                Value = FormatSlot(address >= 0 && address < _vm.StackDepth ? _vm.ReadSlot(address) : 0),
+                Value = FormatSlot(address >= 0 && address < _vm.StackDepth ?
+                    indirect ? _vm.ReadLocationSlot(address) : _vm.ReadSlot(address) : 0),
             };
         }
     }

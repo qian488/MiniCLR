@@ -15,6 +15,15 @@ public sealed class ExecutableMethod
     /// <summary>返回槽位数（0 表示 void）。</summary>
     public required int ReturnSlotCount { get; init; }
 
+    /// <summary>异步方法对调用方返回的任务类型索引；-1 为同步方法。</summary>
+    public int AsyncTaskTypeIndex { get; init; } = -1;
+
+    public int AsyncResultSlotCount { get; init; }
+
+    public int QueryElementSlotCount { get; init; }
+    internal IReadOnlyList<int> QueryElementReferences { get; init; } = Array.Empty<int>();
+    internal int QueryCursorTypeIndex { get; set; } = -1;
+
     /// <summary>返回类型名（调试显示）。</summary>
     public required string ReturnTypeName { get; init; }
 
@@ -27,8 +36,12 @@ public sealed class ExecutableMethod
     /// <summary>此方法是内联结构体的构造函数。</summary>
     public bool IsValueConstructor { get; init; }
 
+    public bool HasManagedReceiver { get; init; }
+
     /// <summary>每个参数的槽位数。</summary>
     public required int[] ParameterSlotCounts { get; init; }
+
+    public IReadOnlyList<bool> ParameterReferences { get; init; } = Array.Empty<bool>();
 
     /// <summary>参数名（调试显示）。</summary>
     public required string[] ParameterNames { get; init; }
@@ -140,6 +153,8 @@ public sealed class Frame
     internal int InitializingTypeIndex = -1;
 
     internal MulticastInvocation? PendingDelegateInvocation { get; set; }
+    internal bool RetryingAwait { get; set; }
+    internal ObjectRef QueryCursor { get; set; }
 }
 
 internal sealed class MulticastInvocation(IEnumerator<ObjectRef> targets, int argumentEnd)
@@ -206,6 +221,9 @@ public sealed class CallStack
 /// <summary>虚拟机运行时类型信息（对象布局与虚方法表）。</summary>
 public sealed class RuntimeType
 {
+    public bool IsTask { get; init; }
+    public int TaskResultSlotCount { get; init; }
+    public IReadOnlyList<int> TaskResultReferences { get; init; } = Array.Empty<int>();
     /// <summary>类型名。</summary>
     public required string Name { get; init; }
 
@@ -218,6 +236,8 @@ public sealed class RuntimeType
     /// <summary>虚方法表（槽位 → 方法索引，-1 表示未绑定）。</summary>
     public required int[] VirtualTable { get; init; }
 
+    internal IReadOnlyDictionary<int, int>? GenericVirtualTable { get; init; }
+
     /// <summary>基类类型索引（-1 表示没有基类或为内建类型）。</summary>
     public int BaseTypeIndex { get; init; } = -1;
 
@@ -229,6 +249,8 @@ public sealed class RuntimeType
 
     /// <summary>是否为接口。</summary>
     public bool IsInterface { get; init; }
+
+    public bool IsStruct { get; init; }
 
     /// <summary>是否为委托类型。</summary>
     public bool IsDelegate { get; init; }

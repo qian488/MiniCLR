@@ -14,7 +14,7 @@ public sealed partial class VirtualMachine
     {
         var trace = _options.Trace;
         var maxInstructions = _options.MaxInstructions;
-        while (_callStack.Count > 0 || TryPushStartupFrame())
+        while ((_callStack.Count > 0 && _asyncScheduler is not { SwitchRequested: true }) || TryContinueExecution())
         {
             var frame = Top;
             var instructions = frame.Method.Instructions;
@@ -36,7 +36,7 @@ public sealed partial class VirtualMachine
 
             // 在实际执行首次访问指令之前运行所需的类型初始化器。
             // 触发指令尚未执行，因此暂停或返回时保留其原始求值栈。
-            if (instruction.OpCode is OpCode.LdSfld or OpCode.StSfld or OpCode.Call or OpCode.NewObj or OpCode.NewValue or OpCode.InvokeDelegate)
+            if (instruction.OpCode is OpCode.LdSfld or OpCode.StSfld or OpCode.LdStaticAddress or OpCode.Call or OpCode.NewObj or OpCode.NewValue or OpCode.InvokeDelegate)
             {
                 try
                 {
@@ -53,18 +53,19 @@ public sealed partial class VirtualMachine
                 }
             }
 
-            var continuingDelegate = instruction.OpCode == OpCode.InvokeDelegate && frame.PendingDelegateInvocation is { IsContinuation: true };
-            if (!continuingDelegate)
+            var continuing = instruction.OpCode == OpCode.InvokeDelegate && frame.PendingDelegateInvocation is { IsContinuation: true } ||
+                instruction.OpCode == OpCode.AwaitTask && frame.RetryingAwait;
+            if (!continuing)
             {
                 _instructionCount++;
             }
 
-            if (trace && !continuingDelegate)
+            if (trace && !continuing)
             {
                 _options.Output.WriteLine("[trace] #" + _instructionCount + " " + frame.Method.Name + " pc=" + pc + " " + instruction.OpCode + " " + instruction.Operand + " sp=" + _sp);
             }
 
-            var debugAction = continuingDelegate ? DebugHookResult.Continue : _debugHook?.Invoke(this, frame, instruction) ?? DebugHookResult.Continue;
+            var debugAction = continuing ? DebugHookResult.Continue : _debugHook?.Invoke(this, frame, instruction) ?? DebugHookResult.Continue;
             if (debugAction == DebugHookResult.PauseBefore)
             {
                 frame.Pc = pc;
@@ -102,6 +103,18 @@ public sealed partial class VirtualMachine
     {
         switch (instruction.OpCode)
         {
+            case OpCode.NewQueryCursor:
+                CreateQueryCursor();
+                return;
+            case OpCode.QueryMoveNext:
+                MoveQueryCursor(frame, instruction.Operand);
+                return;
+            case OpCode.QueryCurrent:
+                ReadQueryCursor(frame, instruction.Operand);
+                return;
+            case OpCode.QueryYield:
+                YieldQueryValue(frame, instruction.Operand);
+                return;
             // ---------------------------------------------------------------- 常量 ----------------------------------------------------------------
             case OpCode.Nop:
                 return;
@@ -181,6 +194,44 @@ public sealed partial class VirtualMachine
 
             case OpCode.LdThis:
                 PushSlot(_stack[frame.SlotBase], isReference: true);
+                return;
+
+            case OpCode.LdLocAddress:
+                PushLocation(StackLocation, frame.SlotBase + instruction.Operand);
+                return;
+
+            case OpCode.LdStaticAddress:
+                PushLocation(StaticLocation, instruction.Operand);
+                return;
+
+            case OpCode.LdFieldAddress:
+                {
+                    var receiver = PopRef();
+                    CheckNonNull(receiver);
+                    PushLocation(receiver.Index, HeapLayout.HeaderSlots + instruction.Operand);
+                    return;
+                }
+
+            case OpCode.LdElementAddress:
+                {
+                    var index = PopSlot();
+                    var array = PopRef();
+                    var (address, _) = GetArrayElementAddress(array, index, instruction.Operand & 0xFFFF,
+                        Math.Max(1, (instruction.Operand >> 16) & 0xFF));
+                    PushLocation(array.Index, address);
+                    return;
+                }
+
+            case OpCode.OffsetAddress:
+                _stack[_sp - 1] += instruction.Operand;
+                return;
+
+            case OpCode.LdIndirect:
+                LoadIndirect(instruction.Operand);
+                return;
+
+            case OpCode.StIndirect:
+                StoreIndirect(instruction.Operand);
                 return;
 
             // ---------------------------------------------------------------- 字段 ----------------------------------------------------------------
@@ -777,7 +828,7 @@ public sealed partial class VirtualMachine
 
             case OpCode.RetVal:
                 {
-                    var returnSlots = frame.Method.ReturnSlotCount;
+                    var returnSlots = frame.Method.AsyncTaskTypeIndex >= 0 ? frame.Method.AsyncResultSlotCount : frame.Method.ReturnSlotCount;
                     if (!ReturnFromFrame(hasValue: true, returnSlots: returnSlots))
                     {
                         _callStack.Clear();
@@ -785,6 +836,14 @@ public sealed partial class VirtualMachine
 
                     return;
                 }
+
+            case OpCode.AwaitTask:
+                AwaitTask(frame, instruction.Operand);
+                return;
+
+            case OpCode.YieldTask:
+                YieldTask(instruction.Operand);
+                return;
 
             // ---------------------------------------------------------------- 调用 ----------------------------------------------------------------
             case OpCode.Call:
@@ -1063,6 +1122,35 @@ public sealed partial class VirtualMachine
     {
         switch (conversion)
         {
+            case ConversionOp.BoxValue:
+                {
+                    var type = TypeAt(targetIndex);
+                    var reference = _memory.NewObject(targetIndex, type.InstanceSlotCount);
+                    var start = _sp - type.InstanceSlotCount;
+                    for (var i = 0; i < type.InstanceSlotCount; i++)
+                    {
+                        _memory.Heap.SetSlot(reference, HeapLayout.HeaderSlots + i, _stack[start + i]);
+                    }
+                    _sp = start;
+                    PushRef(reference);
+                    MaybeCollect();
+                    return;
+                }
+            case ConversionOp.UnboxValue:
+                {
+                    var reference = PopRef();
+                    CheckNonNull(reference);
+                    if (_memory.Heap.GetTypeIndex(reference) != targetIndex)
+                    {
+                        throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "装箱类型与目标结构体类型不匹配。");
+                    }
+                    var type = TypeAt(targetIndex);
+                    for (var i = 0; i < type.InstanceSlotCount; i++)
+                    {
+                        PushSlot(_memory.Heap.GetSlot(reference, HeapLayout.HeaderSlots + i), type.ReferenceSlots.Contains(i));
+                    }
+                    return;
+                }
             case ConversionOp.CastReference:
             case ConversionOp.CastArray:
                 {
@@ -1115,8 +1203,11 @@ public sealed partial class VirtualMachine
     {
         var virtualSlot = operand & 0xFFFF;
         var argumentSlots = (int)((uint)operand >> 16);
-        var receiver = new ObjectRef(_stack[_sp - 1 - argumentSlots]);
-        CallMethod(_image.Methods[ResolveVirtualMethodIndex(receiver, virtualSlot)]);
+        var start = _sp - 1 - argumentSlots;
+        var receiver = new ObjectRef(_stack[start]);
+        var target = _image.Methods[ResolveVirtualMethodIndex(receiver, virtualSlot)];
+        if (target.HasManagedReceiver) InsertBoxedReceiver(start, receiver, argumentSlots);
+        CallMethod(target);
     }
 
     private int ResolveVirtualMethodIndex(ObjectRef receiver, int virtualSlot)
@@ -1125,6 +1216,9 @@ public sealed partial class VirtualMachine
         var actualType = TypeAt(ObjectTypeIndexOf(receiver));
         if (virtualSlot >= actualType.VirtualTable.Length)
         {
+            if (actualType.GenericVirtualTable?.TryGetValue(virtualSlot, out var implementation) == true && implementation >= 0)
+                return implementation;
+
             throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "虚方法槽 " + virtualSlot + " 在类型 '" + actualType.Name + "' 上不存在。");
         }
 
@@ -1318,7 +1412,7 @@ public sealed partial class VirtualMachine
     private void InvokeSingleDelegate(ObjectRef reference, ExecutableMethod target, int argumentSlots)
     {
         var start = _sp - argumentSlots - 1;
-        var expectedArgumentSlots = target.AbsoluteArgumentSlots - (target.IsStatic ? 0 : 1);
+        var expectedArgumentSlots = target.AbsoluteArgumentSlots - (target.IsStatic ? 0 : target.InstanceReceiverSlotCount);
         if (argumentSlots != expectedArgumentSlots)
         {
             throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "委托实参槽数与目标方法不匹配。");
@@ -1330,6 +1424,11 @@ public sealed partial class VirtualMachine
             Array.Copy(_stack, start + 1, _stack, start, argumentSlots);
             Array.Copy(_stackReferences, start + 1, _stackReferences, start, argumentSlots);
             _sp--;
+        }
+        else if (target.HasManagedReceiver)
+        {
+            var receiver = new ObjectRef(_memory.Heap.GetSlot(reference, HeapLayout.HeaderSlots + 1));
+            InsertBoxedReceiver(start, receiver, argumentSlots);
         }
         else
         {
@@ -1350,6 +1449,12 @@ public sealed partial class VirtualMachine
 
     private void CallMethod(ExecutableMethod target)
     {
+        if (target.AsyncTaskTypeIndex >= 0)
+        {
+            StartAsyncCall(target);
+            return;
+        }
+
         // 内建方法（string 的 Length / Substring / ToUpper 等）由宿主直接实现。
         if (target.Intrinsic != MiniCLR.Core.Semantics.IntrinsicKind.None)
         {
@@ -1358,15 +1463,18 @@ public sealed partial class VirtualMachine
         }
 
         if (_options.EnableJit && !_options.Trace && _debugHook is null && _options.MaxInstructions == 0 &&
-            _callStack.Count < _options.MaxCallDepth && PrimitiveMethodJit.Get(target) is { } jit &&
+            ActiveCallDepth() < _options.MaxCallDepth && PrimitiveMethodJit.Get(target) is { } jit &&
+            jit.LastConstantIndex < _image.Doubles.Count &&
             (long)_sp + target.LocalSlotCount + jit.EvaluationSlots <= _options.MaxStackSlots)
         {
             EnsureStack(target.LocalSlotCount + jit.EvaluationSlots);
             var frameBase = _sp - target.TotalArgumentSlots;
-            var value = jit.Execute(_stack, frameBase, out var instructions, out var evaluationPeak);
+            var constants = jit.LastConstantIndex < 0 ? Array.Empty<double>() : _jitDoubleConstants ??= _image.Doubles as double[] ?? _image.Doubles.ToArray();
+            var value = jit.Execute(_stack, frameBase, constants, out var instructions, out var evaluationPeak);
             _peakSp = Math.Max(_peakSp, _sp + target.LocalSlotCount + evaluationPeak);
             _sp = frameBase;
-            PushSlot(value);
+            if (target.ReturnSlotCount == 2) PushLong(value);
+            else PushSlot((int)value);
             _instructionCount += instructions;
             _jitCalls++;
             return;
@@ -1708,6 +1816,7 @@ public sealed partial class VirtualMachine
             }
 
             _callStack.Pop();
+            if (!frame.QueryCursor.IsNull) CompleteQueryCursor(frame.QueryCursor);
             if (frame.InitializingTypeIndex >= 0)
             {
                 var typeIndex = frame.InitializingTypeIndex;
@@ -1720,6 +1829,11 @@ public sealed partial class VirtualMachine
 
         _lastInstructionSourceLine = sourceLine;
         _lastInstructionSourceColumn = sourceColumn;
+        if (_asyncScheduler?.Current is { Task.IsNull: false })
+        {
+            CompleteAsyncMethod(0, exception);
+            return;
+        }
         throw new UncaughtExceptionSignal(GetExceptionMessage(exception), stackTrace ?? Array.Empty<string>());
     }
 

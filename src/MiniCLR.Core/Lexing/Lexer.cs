@@ -39,6 +39,8 @@ public sealed class Lexer
         ["case"] = TokenKind.KwCase,
         ["default"] = TokenKind.KwDefault,
         ["params"] = TokenKind.KwParams,
+        ["ref"] = TokenKind.KwRef,
+        ["out"] = TokenKind.KwOut,
         ["while"] = TokenKind.KwWhile,
         ["for"] = TokenKind.KwFor,
         ["foreach"] = TokenKind.KwForeach,
@@ -57,6 +59,8 @@ public sealed class Lexer
         ["try"] = TokenKind.KwTry,
         ["catch"] = TokenKind.KwCatch,
         ["finally"] = TokenKind.KwFinally,
+        ["async"] = TokenKind.KwAsync,
+        ["await"] = TokenKind.KwAwait,
         ["namespace"] = TokenKind.KwNamespace,
         ["using"] = TokenKind.KwUsing,
     };

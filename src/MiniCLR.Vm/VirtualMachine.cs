@@ -19,7 +19,7 @@ public sealed partial class VirtualMachine : IGcRoots
     private readonly VirtualMachineOptions _options;
     private readonly ManagedMemory _memory;
     private readonly MarkSweepCollector _gc;
-    private readonly CallStack _callStack = new();
+    private CallStack _callStack = new();
     private readonly StaticStorage _statics;
     private readonly int[] _staticFieldOwners;
     private readonly int[] _staticInitializerMethods;
@@ -33,6 +33,7 @@ public sealed partial class VirtualMachine : IGcRoots
     private int _peakSp;
     private long _instructionCount;
     private long _jitCalls;
+    private double[]? _jitDoubleConstants;
     private bool _entryPending;
     private ExecutionResult? _startupFailure;
     private ExecutionResult? _lastFailure;
@@ -327,42 +328,20 @@ public sealed partial class VirtualMachine : IGcRoots
     /// <inheritdoc />
     public IEnumerable<int> EnumerateRoots()
     {
-        // 帧中的参数、this、局部变量和编译器临时槽使用精确引用位图。
-        // 求值栈使用随指令移动的引用标记；旧映像使用保守扫描。
-        var frames = _callStack.Frames;
-        for (var frameIndex = 0; frameIndex < frames.Count; frameIndex++)
+        foreach (var handle in EnumerateFiberRoots(_callStack, _stack, _stackReferences, _sp, _pendingFinally))
         {
-            var frame = frames[frameIndex];
-            if (_image.HasExactReferenceMaps)
-            {
-                foreach (var slot in frame.Method.ReferenceSlots)
-                {
-                    var address = frame.SlotBase + slot;
-                    if ((uint)address < (uint)_sp)
-                    {
-                        yield return _stack[address];
-                    }
-                }
-            }
-            else
-            {
-                var localStart = Math.Clamp(frame.SlotBase, 0, _sp);
-                var localEnd = Math.Clamp(frame.LocalsBase + frame.Method.LocalSlotCount, localStart, _sp);
-                for (var address = localStart; address < localEnd; address++)
-                {
-                    yield return _stack[address];
-                }
-            }
+            yield return handle;
+        }
 
-            var evalStart = frame.LocalsBase + frame.Method.LocalSlotCount;
-            var evalEnd = frameIndex + 1 < frames.Count ? frames[frameIndex + 1].StackBase : _sp;
-            evalStart = Math.Clamp(evalStart, 0, _sp);
-            evalEnd = Math.Clamp(evalEnd, evalStart, _sp);
-            for (var address = evalStart; address < evalEnd; address++)
+        if (_asyncScheduler is { } scheduler)
+        {
+            foreach (var task in scheduler.PendingTasks) yield return task.Index;
+            foreach (var fiber in scheduler.Fibers)
             {
-                if (!_image.HasExactReferenceMaps || _stackReferences[address])
+                if (ReferenceEquals(fiber, scheduler.Current)) continue;
+                foreach (var handle in EnumerateFiberRoots(fiber.Frames, fiber.Stack, fiber.References, fiber.StackDepth, fiber.Finally))
                 {
-                    yield return _stack[address];
+                    yield return handle;
                 }
             }
         }
@@ -379,15 +358,62 @@ public sealed partial class VirtualMachine : IGcRoots
         }
         else
         {
-            foreach (var value in _statics.Slots)
+            foreach (var value in _statics.Slots) yield return value;
+        }
+
+        foreach (var failure in _initializationFailures)
+        {
+            if (failure is { } initializationFailure) yield return initializationFailure.Exception.Index;
+        }
+    }
+
+    private IEnumerable<int> EnumerateFiberRoots(CallStack callStack, int[] stack, bool[] references, int depth,
+        Stack<FinallyContinuation>? pendingFinally)
+    {
+        // 帧中的参数、this、局部变量和编译器临时槽使用精确引用位图。
+        // 求值栈使用随指令移动的引用标记；旧映像使用保守扫描。
+        var frames = callStack.Frames;
+        for (var frameIndex = 0; frameIndex < frames.Count; frameIndex++)
+        {
+            var frame = frames[frameIndex];
+            if (!frame.QueryCursor.IsNull) yield return frame.QueryCursor.Index;
+            if (_image.HasExactReferenceMaps)
             {
-                yield return value;
+                foreach (var slot in frame.Method.ReferenceSlots)
+                {
+                    var address = frame.SlotBase + slot;
+                    if ((uint)address < (uint)depth)
+                    {
+                        yield return stack[address];
+                    }
+                }
+            }
+            else
+            {
+                var localStart = Math.Clamp(frame.SlotBase, 0, depth);
+                var localEnd = Math.Clamp(frame.LocalsBase + frame.Method.LocalSlotCount, localStart, depth);
+                for (var address = localStart; address < localEnd; address++)
+                {
+                    yield return stack[address];
+                }
+            }
+
+            var evalStart = frame.LocalsBase + frame.Method.LocalSlotCount;
+            var evalEnd = frameIndex + 1 < frames.Count ? frames[frameIndex + 1].StackBase : depth;
+            evalStart = Math.Clamp(evalStart, 0, depth);
+            evalEnd = Math.Clamp(evalEnd, evalStart, depth);
+            for (var address = evalStart; address < evalEnd; address++)
+            {
+                if (!_image.HasExactReferenceMaps || references[address])
+                {
+                    yield return stack[address];
+                }
             }
         }
 
-        if (_pendingFinally is not null)
+        if (pendingFinally is not null)
         {
-            foreach (var continuation in _pendingFinally)
+            foreach (var continuation in pendingFinally)
             {
                 if (!continuation.Exception.IsNull)
                 {
@@ -396,13 +422,6 @@ public sealed partial class VirtualMachine : IGcRoots
             }
         }
 
-        foreach (var failure in _initializationFailures)
-        {
-            if (failure is { } initializationFailure)
-            {
-                yield return initializationFailure.Exception.Index;
-            }
-        }
     }
 
     // ================================================================== 执行入口 ==================================================================
@@ -421,7 +440,7 @@ public sealed partial class VirtualMachine : IGcRoots
             return _lastFailure;
         }
 
-        if (_callStack.Count == 0)
+        if (_callStack.Count == 0 && _asyncScheduler is null)
         {
             _entryPending = true;
         }
@@ -465,6 +484,7 @@ public sealed partial class VirtualMachine : IGcRoots
         {
             case OpCode.LdSfld:
             case OpCode.StSfld:
+            case OpCode.LdStaticAddress:
                 var slot = instruction.Operand & 0xFFFF;
                 if ((uint)slot < (uint)_staticFieldOwners.Length)
                 {
@@ -553,6 +573,7 @@ public sealed partial class VirtualMachine : IGcRoots
         catch (UncaughtExceptionSignal signal)
         {
             success = false;
+            AbandonAsyncWork();
             diagnostics.Add(new Diagnostic(
                 DiagnosticCodes.UncaughtException,
                 DiagnosticSeverity.Error,
@@ -652,7 +673,7 @@ public sealed partial class VirtualMachine : IGcRoots
     /// </summary>
     private void PushFrame(ExecutableMethod method, int argumentSlots, int returnPc, int stackBase, bool isEntry)
     {
-        if (_callStack.Count >= _options.MaxCallDepth)
+        if (ActiveCallDepth() >= _options.MaxCallDepth)
         {
             throw new VmRuntimeException(RuntimeExceptionKind.StackOverflow, "调用栈深度超过 " + _options.MaxCallDepth + "。");
         }
@@ -685,6 +706,18 @@ public sealed partial class VirtualMachine : IGcRoots
     private bool ReturnFromFrame(bool hasValue, int returnSlots)
     {
         var frame = _callStack.Pop();
+        if (!frame.QueryCursor.IsNull)
+        {
+            CompleteQueryCursor(frame.QueryCursor);
+            _sp = frame.StackBase;
+            PushBool(false);
+            return true;
+        }
+        if (_callStack.Count == 0 && frame.Method.AsyncTaskTypeIndex >= 0)
+        {
+            CompleteAsyncMethod(hasValue ? returnSlots : 0, ObjectRef.Null);
+            return true;
+        }
         if (frame.InitializingTypeIndex >= 0)
         {
             _initializationStates[frame.InitializingTypeIndex] = InitializationState.Complete;

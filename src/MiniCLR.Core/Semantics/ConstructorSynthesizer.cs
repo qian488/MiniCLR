@@ -283,7 +283,11 @@ internal static class ConstructorSynthesizer
 
         // 转发时使用同名参数：子类必须以完全同名、同类型的参数书写构造函数。
         var arguments = baseCtor.Parameters
-            .Select(p => (Expression)new IdentifierExpression { Name = p.Name, Span = info.Span })
+            .Select(p =>
+            {
+                Expression target = new IdentifierExpression { Name = p.Name, Span = info.Span };
+                return p.IsByReference ? new ReferenceArgumentExpression { Target = target, PassingMode = p.PassingMode, Span = info.Span } : target;
+            })
             .ToList();
 
         var span = info.Span;

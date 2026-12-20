@@ -168,7 +168,7 @@ internal sealed partial class CodeGenerator
     // ================================================================== 表达式器 ==================================================================
 
     /// <summary>单个方法的发射器：指令缓存、跳转修补、行号、栈深度。</summary>
-    private sealed class MethodEmitter
+    private sealed partial class MethodEmitter
     {
         private readonly CodeGenerator _owner;
         private readonly MethodSymbol _method;
@@ -195,7 +195,7 @@ internal sealed partial class CodeGenerator
             _method = method;
             _bound = bound;
             // 槽位编号把 this 与参数排在最前面（this=0），临时槽位必须从「参数槽数 + 局部槽数」之后开始。
-            _argumentSlots = method.ReceiverSlotCount + method.Parameters.Sum(p => p.Type.SlotCount);
+            _argumentSlots = method.ReceiverSlotCount + method.Parameters.Sum(parameter => parameter.SlotCount);
             _tempSlotStart = _argumentSlots + bound.LocalSlotCount;
             _referenceSlots = new HashSet<int>(bound.ReferenceSlots);
         }
@@ -226,7 +226,7 @@ internal sealed partial class CodeGenerator
 
                 if (_returnSlot >= 0)
                 {
-                    var slots = _method.ReturnType.SlotCount;
+                    var slots = _method.BodyReturnType.SlotCount;
                     Emit(OpCode.LdLoc, PackSlotWidth(_returnSlot, slots));
                     Push(slots);
                     Emit(OpCode.RetVal);
@@ -272,15 +272,15 @@ internal sealed partial class CodeGenerator
                 return;
             }
 
-            if (_method.ReturnType.IsVoid)
+            if (_method.BodyReturnType.IsVoid)
             {
                 Emit(OpCode.Ret);
                 return;
             }
 
-            EmitDefaultValue(_method.ReturnType);
+            EmitDefaultValue(_method.BodyReturnType);
             Emit(OpCode.RetVal);
-            Pop(_method.ReturnType.SlotCount);
+            Pop(_method.BodyReturnType.SlotCount);
         }
 
         // ---------------------------------------------------------------- 指令与栈深度 ----------------------------------------------------------------
@@ -389,6 +389,12 @@ internal sealed partial class CodeGenerator
                     EmitForeach(foreachStatement);
                     return;
 
+                case BoundQueryYieldStatement yielded:
+                    EmitExpression(yielded.Value);
+                    Emit(OpCode.QueryYield, yielded.Value.Type.SlotCount);
+                    Pop(yielded.Value.Type.SlotCount);
+                    return;
+
                 case BoundSwitchStatement switchStatement:
                     EmitSwitch(switchStatement);
                     return;
@@ -453,7 +459,15 @@ internal sealed partial class CodeGenerator
 
         private void EmitDiscard(BoundExpression expression)
         {
-            EmitExpression(expression);
+            if (expression is BoundIncrementExpression increment)
+            {
+                MarkLine(increment.Span);
+                EmitIncrement(increment, returnOldValue: false);
+            }
+            else
+            {
+                EmitExpression(expression);
+            }
             if (!expression.Type.IsVoid)
             {
                 Emit(OpCode.Pop, expression.Type.SlotCount);
@@ -471,7 +485,7 @@ internal sealed partial class CodeGenerator
                 {
                     if (_returnSlot < 0)
                     {
-                        _returnSlot = AllocateTemp(slots, _method.ReturnType);
+                        _returnSlot = AllocateTemp(slots, _method.BodyReturnType);
                     }
 
                     Emit(OpCode.StLoc, PackSlotWidth(_returnSlot, slots));
@@ -604,6 +618,11 @@ internal sealed partial class CodeGenerator
         /// <summary>foreach 展开为 while 循环（$n 保存数组 / 字符串，$i 为隐藏下标）。</summary>
         private void EmitForeach(BoundForeachStatement statement)
         {
+            if (statement.QueryProducer is not null)
+            {
+                EmitQueryForeach(statement);
+                return;
+            }
             var iterableSlot = AllocateTemp(1, statement.Iterable.Type);
             EmitExpression(statement.Iterable);
             Emit(OpCode.StLoc, iterableSlot);
@@ -626,17 +645,17 @@ internal sealed partial class CodeGenerator
             Pop(2);
             Push(1);
             var exitBranch = EmitBranch(OpCode.BrFalse);
+            Pop(1);
 
             Emit(OpCode.LdLoc, iterableSlot);
             Push(1);
             Emit(OpCode.LdLoc, statement.IndexVariable.Slot);
             Push(1);
-            Emit(OpCode.LdElem, Math.Max(1, statement.Variable.Type.SlotCount));
+            var raw = statement.RawElement ?? statement.Variable;
+            Emit(OpCode.LdElem, Math.Max(1, raw.Type.SlotCount));
             Pop(2);
-            Push(statement.Variable.Type.SlotCount);
-            Emit(OpCode.StLoc, PackSlotWidth(statement.Variable.Slot, statement.Variable.Type.SlotCount));
-            Pop(statement.Variable.Type.SlotCount);
-            EmitCapturedCellInitialization(statement.Variable);
+            Push(raw.Type.SlotCount);
+            StoreForeachElement(statement);
 
             var loop = new LoopState(_protectedFinallyDepth);
             _loops.Push(loop);
@@ -857,19 +876,41 @@ internal sealed partial class CodeGenerator
                     Push(1);
                     return;
 
+                case BoundAwaitExpression awaited:
+                    EmitExpression(awaited.Operand);
+                    Emit(OpCode.AwaitTask, awaited.Type.SlotCount);
+                    Pop(1);
+                    Push(awaited.Type.SlotCount);
+                    return;
+
+                case BoundYieldTaskExpression yield:
+                    Emit(OpCode.YieldTask, _owner.TypeIndex(yield.Type));
+                    Push(1);
+                    return;
+
                 case BoundLocalReadExpression local:
                     if (local.Variable.Capture is not null)
                     {
                         EmitExpression(CapturedLocalField(local));
                         return;
                     }
-                    Emit(OpCode.LdLoc, PackSlotWidth(local.Variable.Slot, local.Variable.Type.SlotCount));
+                    if (local.Variable.IsManagedReference)
+                    {
+                        EmitManagedAddress(local);
+                        Emit(OpCode.LdIndirect, local.Type.SlotCount);
+                        Pop(2);
+                    }
+                    else Emit(OpCode.LdLoc, PackSlotWidth(local.Variable.Slot, local.Variable.Type.SlotCount));
                     Push(local.Variable.Type.SlotCount);
                     return;
 
                 case BoundThisExpression:
                     Emit(OpCode.LdThis);
                     Push(1);
+                    return;
+
+                case BoundReferenceArgumentExpression reference:
+                    EmitManagedAddress(reference.Target);
                     return;
 
                 case BoundAssignmentExpression assignment:
@@ -881,19 +922,7 @@ internal sealed partial class CodeGenerator
                     return;
 
                 case BoundIncrementExpression increment:
-                    if (increment.Target is BoundStructFieldExpression structField)
-                    {
-                        EmitStructFieldCompoundAssignment(structField, increment.Value, BinaryOpCode(increment.Operator.Kind), returnOldValue: !increment.IsPrefix);
-                        return;
-                    }
-                    EmitCompoundAssignment(new BoundCompoundAssignmentExpression
-                    {
-                        Target = increment.Target,
-                        Operator = increment.Operator,
-                        Value = increment.Value,
-                        Type = increment.Type,
-                        Span = increment.Span,
-                    });
+                    EmitIncrement(increment, returnOldValue: !increment.IsPrefix);
                     return;
 
                 case BoundFieldReadExpression fieldRead:
@@ -1139,6 +1168,53 @@ internal sealed partial class CodeGenerator
             return (root, offset);
         }
 
+        private void EmitManagedAddress(BoundExpression expression, bool copyReadOnly = false)
+        {
+            var (root, offset) = expression is BoundStructFieldExpression field
+                ? StructFieldRoot(field) : (expression, 0);
+            if (root is BoundLocalReadExpression { Variable.Capture: not null } captured)
+                root = CapturedLocalField(captured);
+            if (copyReadOnly && !expression.HasWritableStorage)
+            {
+                var temporary = AllocateTemp(expression.Type.SlotCount, expression.Type);
+                EmitExpression(expression);
+                Emit(OpCode.StLoc, PackSlotWidth(temporary, expression.Type.SlotCount));
+                Pop(expression.Type.SlotCount);
+                Emit(OpCode.LdLocAddress, temporary);
+                Push(2);
+                return;
+            }
+
+            switch (root)
+            {
+                case BoundLocalReadExpression { Variable.IsManagedReference: true } local:
+                    Emit(OpCode.LdLoc, PackSlotWidth(local.Variable.Slot, 2));
+                    if (offset != 0) Emit(OpCode.OffsetAddress, offset);
+                    break;
+                case BoundLocalReadExpression local:
+                    Emit(OpCode.LdLocAddress, local.Variable.Slot + offset);
+                    break;
+                case BoundStaticFieldReadExpression staticField:
+                    Emit(OpCode.LdStaticAddress, staticField.Field.DeclaringType.StaticSlotBase + staticField.Field.StaticSlot + offset);
+                    break;
+                case BoundFieldReadExpression instanceField:
+                    EmitExpression(instanceField.Receiver);
+                    Emit(OpCode.LdFieldAddress, instanceField.Field.Slot + offset);
+                    Pop(1);
+                    break;
+                case BoundArrayIndexExpression element:
+                    EmitExpression(element.Array);
+                    EmitExpression(element.Index);
+                    Emit(OpCode.LdElementAddress, PackSlotWidth(offset, expression.Type.SlotCount));
+                    Pop(2);
+                    break;
+                default:
+                    _owner.Error(DiagnosticCodes.InvalidBytecode, "表达式缺少可写存储位置。", expression.Span);
+                    return;
+            }
+            Push(2);
+        }
+
         private static BoundFieldReadExpression CapturedLocalField(BoundLocalReadExpression expression)
         {
             var capture = expression.Variable.Capture!;
@@ -1173,6 +1249,11 @@ internal sealed partial class CodeGenerator
             var width = field.Type.SlotCount;
             switch (root)
             {
+                case BoundLocalReadExpression { Variable.IsManagedReference: true }:
+                    EmitManagedAddress(field);
+                    Emit(OpCode.LdIndirect, width);
+                    Pop(2);
+                    break;
                 case BoundLocalReadExpression local:
                     Emit(OpCode.LdLoc, PackSlotWidth(local.Variable.Slot + offset, width));
                     break;
@@ -1207,6 +1288,9 @@ internal sealed partial class CodeGenerator
             var width = value.Type.SlotCount;
             switch (root)
             {
+                case BoundLocalReadExpression { Variable.IsManagedReference: true }:
+                    EmitIndirectAssignment(field, value);
+                    return;
                 case BoundLocalReadExpression local:
                     EmitExpression(value);
                     Emit(OpCode.Dup, width);
@@ -1261,7 +1345,7 @@ internal sealed partial class CodeGenerator
                 }
 
                 Emit(OpCode.NewValue, _owner.MethodIndex(constructor));
-                Pop(expression.Arguments.Sum(argument => argument.Type.SlotCount));
+                Pop(constructor.Parameters.Sum(parameter => parameter.SlotCount));
                 Push(width);
             }
             else
@@ -1277,10 +1361,21 @@ internal sealed partial class CodeGenerator
             var temporary = AllocateTemp(width, expression.Type);
             Emit(OpCode.StLoc, PackSlotWidth(temporary, width));
             Pop(width);
-            foreach (var (field, value) in expression.Initializers)
+            foreach (var initializer in expression.Initializers)
             {
+                var (field, setter, value) = initializer;
+                if (setter is not null)
+                {
+                    Emit(OpCode.LdLocAddress, temporary);
+                    Push(2);
+                    EmitExpression(value);
+                    EmitAccessorCall(setter, value.Type.SlotCount);
+                    Pop(2 + value.Type.SlotCount);
+                    continue;
+                }
+
                 EmitExpression(value);
-                Emit(OpCode.StLoc, PackSlotWidth(temporary + field.Slot, field.Type.SlotCount));
+                Emit(OpCode.StLoc, PackSlotWidth(temporary + field!.Slot, field.Type.SlotCount));
                 Pop(field.Type.SlotCount);
             }
             Emit(OpCode.LdLoc, PackSlotWidth(temporary, width));
@@ -1296,6 +1391,10 @@ internal sealed partial class CodeGenerator
             {
                 case BoundStructFieldExpression structField:
                     EmitStructFieldAssignment(structField, assignment.Value);
+                    return;
+
+                case BoundLocalReadExpression { Variable.IsManagedReference: true }:
+                    EmitIndirectAssignment(target, assignment.Value);
                     return;
 
                 case BoundLocalReadExpression local:
@@ -1344,8 +1443,7 @@ internal sealed partial class CodeGenerator
                     var resultSlot = AllocateTemp(valueSlots, assignment.Type);
                     if (call.Receiver is not null)
                     {
-                        EmitExpression(call.Receiver);
-                        Emit(OpCode.CheckNotNull);
+                        EmitCallReceiver(setter, call.Receiver);
                     }
                     EmitExpression(assignment.Value);
                     Emit(OpCode.Dup, valueSlots);
@@ -1353,7 +1451,7 @@ internal sealed partial class CodeGenerator
                     Emit(OpCode.StLoc, PackSlotWidth(resultSlot, valueSlots));
                     Pop(valueSlots);
                     EmitAccessorCall(setter, valueSlots);
-                    Pop(valueSlots + (setter.IsStatic ? 0 : 1));
+                    Pop(valueSlots + setter.ReceiverSlotCount);
                     Emit(OpCode.LdLoc, PackSlotWidth(resultSlot, valueSlots));
                     Push(valueSlots);
                     return;
@@ -1361,6 +1459,33 @@ internal sealed partial class CodeGenerator
                 default:
                     _owner.Error(DiagnosticCodes.InvalidBytecode, "无法为赋值目标生成字节码。", assignment.Span);
                     return;
+            }
+        }
+
+        private void EmitIncrement(BoundIncrementExpression increment, bool returnOldValue)
+        {
+            var op = BinaryOpCode(increment.Operator.Kind);
+            if (increment.Target is BoundCallExpression property && property.Method.AccessorFor?.Setter is { } setter)
+            {
+                EmitPropertyCompoundAssignment(property, setter, increment.Value, op, returnOldValue);
+                return;
+            }
+
+            if (increment.Target is not BoundLocalReadExpression { Variable: { IsManagedReference: false, Capture: null } })
+            {
+                EmitIndirectCompoundAssignment(increment.Target, increment.Value, op, returnOldValue);
+                return;
+            }
+
+            if (returnOldValue) EmitExpression(increment.Target);
+            EmitCompoundAssignment(new BoundCompoundAssignmentExpression
+            {
+                Target = increment.Target, Operator = increment.Operator, Value = increment.Value, Type = increment.Type, Span = increment.Span,
+            });
+            if (returnOldValue)
+            {
+                Emit(OpCode.Pop, increment.Type.SlotCount);
+                Pop(increment.Type.SlotCount);
             }
         }
 
@@ -1378,6 +1503,10 @@ internal sealed partial class CodeGenerator
                     EmitStructFieldCompoundAssignment(field, compound.Value, op);
                     return;
 
+                case BoundLocalReadExpression { Variable.IsManagedReference: true }:
+                    EmitIndirectCompoundAssignment(target, compound.Value, op);
+                    return;
+
                 case BoundLocalReadExpression local:
                     Emit(OpCode.LdLoc, PackSlotWidth(local.Variable.Slot, local.Variable.Type.SlotCount));
                     Push(local.Variable.Type.SlotCount);
@@ -1385,6 +1514,7 @@ internal sealed partial class CodeGenerator
                     Emit(op);
                     Pop(local.Variable.Type.SlotCount + valueSlots);
                     Push(resultSlots);
+                    if (local.Type.IsChar) EmitCharMask();
                     Emit(OpCode.Dup, resultSlots);
                     Push(resultSlots);
                     Emit(OpCode.StLoc, PackSlotWidth(local.Variable.Slot, valueSlots));
@@ -1453,9 +1583,8 @@ internal sealed partial class CodeGenerator
                     Push(resultSlots);
                     return;
 
-                case BoundCallExpression property when op is OpCode.CombineDelegate or OpCode.RemoveDelegate &&
-                    property.Method.AccessorFor?.Setter is { } setter:
-                    EmitDelegatePropertyAssignment(property, setter, compound.Value, op);
+                case BoundCallExpression property when property.Method.AccessorFor?.Setter is { } setter:
+                    EmitPropertyCompoundAssignment(property, setter, compound.Value, op);
                     return;
 
                 default:
@@ -1464,32 +1593,88 @@ internal sealed partial class CodeGenerator
             }
         }
 
-        private void EmitDelegatePropertyAssignment(BoundCallExpression property, MethodSymbol setter, BoundExpression value, OpCode op)
+        private void EmitCallReceiver(MethodSymbol method, BoundExpression receiver)
         {
+            if (method.HasManagedReceiver)
+            {
+                EmitManagedAddress(receiver, copyReadOnly: true);
+            }
+            else
+            {
+                EmitExpression(receiver);
+                if (!receiver.Type.IsStruct) Emit(OpCode.CheckNotNull);
+            }
+        }
+
+        private void EmitPropertyCompoundAssignment(BoundCallExpression property, MethodSymbol setter, BoundExpression value, OpCode op,
+            bool returnOldValue = false)
+        {
+            var receiverWidth = setter.ReceiverSlotCount;
+            var width = property.Type.SlotCount;
             if (property.Receiver is not null)
             {
-                EmitExpression(property.Receiver);
-                Emit(OpCode.CheckNotNull);
-                Emit(OpCode.Dup, 1);
-                Push(1);
+                EmitCallReceiver(setter, property.Receiver);
+                Emit(OpCode.Dup, receiverWidth);
+                Push(receiverWidth);
             }
 
-            EmitAccessorCall(property.Method, 0);
-            Pop(property.Method.IsStatic ? 0 : 1);
-            Push(1);
+            EmitAccessorCall(property.Method.AccessorFor!.Getter!, 0);
+            Pop(receiverWidth);
+            Push(width);
+            var resultSlot = AllocateTemp(width, property.Type);
+            if (returnOldValue) SaveAssignmentResult(resultSlot, width);
             EmitExpression(value);
             Emit(op);
-            Pop(1);
+            Pop(value.Type.SlotCount);
+            if (property.Type.IsChar) EmitCharMask();
+            if (!returnOldValue) SaveAssignmentResult(resultSlot, width);
+            EmitAccessorCall(setter, width);
+            Pop(receiverWidth + width);
+            Emit(OpCode.LdLoc, PackSlotWidth(resultSlot, width));
+            Push(width);
+        }
 
-            var resultSlot = AllocateTemp(1, property.Type);
-            Emit(OpCode.Dup, 1);
-            Push(1);
-            Emit(OpCode.StLoc, PackSlotWidth(resultSlot, 1));
-            Pop(1);
-            EmitAccessorCall(setter, 1);
-            Pop(setter.IsStatic ? 1 : 2);
-            Emit(OpCode.LdLoc, PackSlotWidth(resultSlot, 1));
-            Push(1);
+        private void SaveAssignmentResult(int slot, int width)
+        {
+            Emit(OpCode.Dup, width);
+            Push(width);
+            Emit(OpCode.StLoc, PackSlotWidth(slot, width));
+            Pop(width);
+        }
+
+        private void EmitIndirectAssignment(BoundExpression target, BoundExpression value)
+        {
+            var width = target.Type.SlotCount;
+            var result = AllocateTemp(width, target.Type);
+            EmitManagedAddress(target);
+            EmitExpression(value);
+            SaveAssignmentResult(result, width);
+            Emit(OpCode.StIndirect, width);
+            Pop(width + 2);
+            Emit(OpCode.LdLoc, PackSlotWidth(result, width));
+            Push(width);
+        }
+
+        private void EmitIndirectCompoundAssignment(BoundExpression target, BoundExpression value, OpCode op, bool returnOldValue = false)
+        {
+            var width = target.Type.SlotCount;
+            var result = AllocateTemp(width, target.Type);
+            EmitManagedAddress(target);
+            Emit(OpCode.Dup2);
+            Push(2);
+            Emit(OpCode.LdIndirect, width);
+            Pop(2);
+            Push(width);
+            if (returnOldValue) SaveAssignmentResult(result, width);
+            EmitExpression(value);
+            Emit(op);
+            Pop(value.Type.SlotCount);
+            if (target.Type.IsChar) EmitCharMask();
+            if (!returnOldValue) SaveAssignmentResult(result, width);
+            Emit(OpCode.StIndirect, width);
+            Pop(width + 2);
+            Emit(OpCode.LdLoc, PackSlotWidth(result, width));
+            Push(width);
         }
 
         private void EmitAccessorCall(MethodSymbol accessor, int argumentSlots)
@@ -1512,6 +1697,9 @@ internal sealed partial class CodeGenerator
             int addressSlots = 0;
             switch (root)
             {
+                case BoundLocalReadExpression { Variable.IsManagedReference: true }:
+                    EmitIndirectCompoundAssignment(field, value, op, returnOldValue);
+                    return;
                 case BoundLocalReadExpression local:
                     load = OpCode.LdLoc;
                     store = OpCode.StLoc;
@@ -1586,12 +1774,12 @@ internal sealed partial class CodeGenerator
             }
 
             var isInstance = call.Receiver is not null;
-            var operandSlots = call.Arguments.Sum(a => a.Type.SlotCount) + (isInstance ? 1 : 0);
+            var argumentSlots = call.Arguments.Sum(ArgumentWidth);
+            var operandSlots = argumentSlots + (isInstance ? call.Method.ReceiverSlotCount : 0);
 
             if (isInstance)
             {
-                EmitExpression(call.Receiver!);
-                Emit(OpCode.CheckNotNull);
+                EmitCallReceiver(call.Method, call.Receiver!);
             }
 
             foreach (var argument in call.Arguments)
@@ -1625,7 +1813,6 @@ internal sealed partial class CodeGenerator
             }
             else if (call.IsVirtualCall && call.Method.VirtualSlot >= 0)
             {
-                var argumentSlots = operandSlots - 1;
                 if (call.Method.VirtualSlot > ushort.MaxValue || argumentSlots > ushort.MaxValue)
                 {
                     _owner.Error(DiagnosticCodes.InvalidBytecode, "虚方法槽或参数槽数超出字节码范围。", call.Span);
@@ -1654,7 +1841,7 @@ internal sealed partial class CodeGenerator
                 EmitExpression(argument);
             }
 
-            var argumentSlots = newObject.Arguments.Sum(a => a.Type.SlotCount);
+            var argumentSlots = newObject.Arguments.Sum(ArgumentWidth);
             Emit(OpCode.NewObj, _owner.MethodIndex(newObject.Constructor));
             Pop(argumentSlots);
             Push(1);
@@ -1699,11 +1886,13 @@ internal sealed partial class CodeGenerator
         {
             EmitExpression(expression.Delegate);
             foreach (var argument in expression.Arguments) EmitExpression(argument);
-            var argumentSlots = expression.Arguments.Sum(argument => argument.Type.SlotCount);
+            var argumentSlots = expression.Arguments.Sum(ArgumentWidth);
             Emit(OpCode.InvokeDelegate, argumentSlots);
             Pop(argumentSlots + 1);
             Push(expression.Type.SlotCount);
         }
+
+        private static int ArgumentWidth(BoundExpression argument) => argument is BoundReferenceArgumentExpression ? 2 : argument.Type.SlotCount;
 
         /// <summary>生成 params 实参数组：创建数组后逐个写入元素，最后栈顶保留数组引用。</summary>
         private void EmitParamsArray(BoundParamsArrayExpression paramsArray)
@@ -1747,24 +1936,37 @@ internal sealed partial class CodeGenerator
                     Push(to.SlotCount);
                     return;
 
-                case ConversionKind.CharToInt:
                 case ConversionKind.IntToChar:
+                    EmitCharMask();
+                    return;
+                case ConversionKind.CharToInt:
                 case ConversionKind.EnumConversion:
                     // char 与 int 在求值栈上都占一个槽位，且 char 以整数保存。
                     return;
 
                 default:
-                    Emit(OpCode.Conv, (int)ToConversionOp(conversion.Kind) | _owner.TypeIndex(to) << 8);
+                    Emit(OpCode.Conv, (int)ToConversionOp(conversion.Kind) |
+                        _owner.TypeIndex(conversion.Kind == ConversionKind.BoxValue ? from : to) << 8);
                     Pop(from.SlotCount);
                     Push(to.SlotCount);
                     return;
             }
         }
 
+        private void EmitCharMask()
+        {
+            Emit(OpCode.LdcI4, ushort.MaxValue);
+            Push(1);
+            Emit(OpCode.AndI4);
+            Pop(1);
+        }
+
         private static ConversionOp ToConversionOp(ConversionKind kind) => kind switch
         {
             ConversionKind.CastArray => ConversionOp.CastArray,
             ConversionKind.AsReference => ConversionOp.AsReference,
+            ConversionKind.BoxValue => ConversionOp.BoxValue,
+            ConversionKind.UnboxValue => ConversionOp.UnboxValue,
             _ => ConversionOp.CastReference,
         };
     }

@@ -8,7 +8,7 @@ namespace MiniCLR.Core.Parsing;
 /// 递归下降解析器（表达式部分使用 Pratt 解析）。
 /// 错误恢复：语句级在分号、右花括号或语句关键字处同步；声明级在成员边界处同步。
 /// </summary>
-public sealed class Parser
+public sealed partial class Parser
 {
     private static readonly (TokenKind Kind, BinaryOperator Op, int Precedence)[] BinaryOperators =
     {
@@ -334,6 +334,7 @@ public sealed class Parser
     private MethodDeclaration ParseTopLevelFunction()
     {
         var start = Current.Span;
+        var isAsync = Match(TokenKind.KwAsync);
         var returnType = ParseTypeReference();
         var name = Expect(TokenKind.Identifier, "顶层函数名");
         var typeParameters = ParseTypeParameters();
@@ -344,6 +345,7 @@ public sealed class Parser
         {
             Name = name.Text,
             IsStatic = true,
+            IsAsync = isAsync,
             ReturnType = returnType,
             TypeParameters = typeParameters,
             TypeConstraints = constraints,
@@ -626,6 +628,7 @@ public sealed class Parser
             Report(DiagnosticCodes.DuplicateModifier, "virtual 与 override 不能同时使用。", start);
         }
 
+        var isAsync = Match(TokenKind.KwAsync);
         var isConst = Match(TokenKind.KwConst);
         if (isConst && inInterface)
         {
@@ -695,6 +698,7 @@ public sealed class Parser
             return new MethodDeclaration
             {
                 Name = ctorName.Text,
+                IsAsync = isAsync,
                 Visibility = visibility,
                 ReturnType = new TypeReference { BuiltIn = BuiltInType.Void, Span = start },
                 Parameters = ctorParameters,
@@ -730,6 +734,7 @@ public sealed class Parser
             return new MethodDeclaration
             {
                 Name = nameToken.Text,
+                IsAsync = isAsync,
                 Visibility = visibility,
                 IsStatic = isStaticMember,
                 IsVirtual = isVirtual,
@@ -750,6 +755,10 @@ public sealed class Parser
         }
 
         var memberName = Advance();
+        if (isAsync)
+        {
+            Report(DiagnosticCodes.UnexpectedToken, "async 只能修饰有方法体的方法。", start);
+        }
 
         if (Check(TokenKind.LeftBrace))
         {
@@ -878,9 +887,11 @@ public sealed class Parser
             {
                 var start = Current.Span;
                 var isParams = Match(TokenKind.KwParams);
+                var passingMode = ParsePassingMode();
                 var type = ParseTypeReference();
                 var nameToken = Expect(TokenKind.Identifier, "参数名");
-                parameters.Add(new ParameterDeclaration { Name = nameToken.Text, Type = type, IsParams = isParams, Span = start.To(nameToken.Span) });
+                parameters.Add(new ParameterDeclaration { Name = nameToken.Text, Type = type, IsParams = isParams,
+                    PassingMode = passingMode, Span = start.To(nameToken.Span) });
             }
             while (Match(TokenKind.Comma));
         }
@@ -1092,6 +1103,7 @@ public sealed class Parser
     /// </summary>
     private bool LooksLikeTopLevelFunction()
     {
+        if (Check(TokenKind.KwAsync)) return true;
         var kind = Current.Kind;
         var isTypeKeyword = kind is TokenKind.KwInt or TokenKind.KwFloat or TokenKind.KwBool or TokenKind.KwString or TokenKind.KwChar or TokenKind.KwVoid;
         if (!isTypeKeyword && kind != TokenKind.Identifier)
@@ -1525,6 +1537,7 @@ public sealed class Parser
     private Expression ParseExpression()
     {
         if (LooksLikeLambda()) return ParseLambda();
+        if (IsQueryStart()) return ParseQuery();
         var left = ParseTernary();
         var assignment = Current.Kind switch
         {
@@ -1563,9 +1576,10 @@ public sealed class Parser
 
     private bool LooksLikeLambda()
     {
-        if (Check(TokenKind.Identifier) && Peek().Kind == TokenKind.FatArrow) return true;
-        if (!Check(TokenKind.LeftParen)) return false;
-        for (var index = _index + 1; index < _tokens.Count; index++)
+        var offset = Check(TokenKind.KwAsync) ? 1 : 0;
+        if (Peek(offset).Kind == TokenKind.Identifier && Peek(offset + 1).Kind == TokenKind.FatArrow) return true;
+        if (Peek(offset).Kind != TokenKind.LeftParen) return false;
+        for (var index = _index + offset + 1; index < _tokens.Count; index++)
         {
             var kind = _tokens[index].Kind;
             if (kind == TokenKind.RightParen)
@@ -1578,6 +1592,7 @@ public sealed class Parser
     private Expression ParseLambda()
     {
         var start = Current.Span;
+        var isAsync = Match(TokenKind.KwAsync);
         var parameters = new List<LambdaParameter>();
         if (Match(TokenKind.LeftParen))
         {
@@ -1586,11 +1601,12 @@ public sealed class Parser
                 do
                 {
                     var parameterStart = Current.Span;
+                    var mode = ParsePassingMode();
                     TypeReference? type = null;
                     if (!(Check(TokenKind.Identifier) && Peek().Kind is TokenKind.Comma or TokenKind.RightParen))
                         type = ParseTypeReference();
                     var name = Expect(TokenKind.Identifier, "Lambda 参数名");
-                    parameters.Add(new LambdaParameter { Name = name.Text, Type = type, Span = parameterStart.To(name.Span) });
+                    parameters.Add(new LambdaParameter { Name = name.Text, Type = type, PassingMode = mode, Span = parameterStart.To(name.Span) });
                 }
                 while (Match(TokenKind.Comma));
             }
@@ -1605,10 +1621,10 @@ public sealed class Parser
         if (Check(TokenKind.LeftBrace))
         {
             var body = ParseBlock();
-            return new LambdaExpression { Parameters = parameters, BlockBody = body, Span = start.To(body.Span) };
+            return new LambdaExpression { IsAsync = isAsync, Parameters = parameters, BlockBody = body, Span = start.To(body.Span) };
         }
         var expression = ParseExpression();
-        return new LambdaExpression { Parameters = parameters, ExpressionBody = expression, Span = start.To(expression.Span) };
+        return new LambdaExpression { IsAsync = isAsync, Parameters = parameters, ExpressionBody = expression, Span = start.To(expression.Span) };
     }
 
     private Expression ParseTernary()
@@ -1673,6 +1689,11 @@ public sealed class Parser
     private Expression ParseUnary()
     {
         var start = Current.Span;
+        if (Match(TokenKind.KwAwait))
+        {
+            var awaited = ParseUnary();
+            return new AwaitExpression { Operand = awaited, Span = start.To(awaited.Span) };
+        }
         var op = Current.Kind switch
         {
             TokenKind.Bang => UnaryOperator.LogicalNot,
@@ -1786,7 +1807,20 @@ public sealed class Parser
         {
             do
             {
-                arguments.Add(ParseExpression());
+                var start = Current.Span;
+                var mode = ParsePassingMode();
+                if (mode == ParameterPassingMode.Out && LooksLikeDeclaration() && !Check(TokenKind.KwConst))
+                {
+                    var type = ParseTypeReference();
+                    var local = Expect(TokenKind.Identifier, "out 变量名");
+                    arguments.Add(new OutVariableExpression { Name = local.Text, Type = type, Span = start.To(local.Span) });
+                    continue;
+                }
+                var target = ParseExpression();
+                arguments.Add(mode == ParameterPassingMode.Value ? target : new ReferenceArgumentExpression
+                {
+                    Target = target, PassingMode = mode, Span = start.To(target.Span),
+                });
             }
             while (Match(TokenKind.Comma));
         }
@@ -1794,6 +1828,9 @@ public sealed class Parser
         Expect(TokenKind.RightParen, "右圆括号");
         return arguments;
     }
+
+    private ParameterPassingMode ParsePassingMode() => Match(TokenKind.KwRef) ? ParameterPassingMode.Ref
+        : Match(TokenKind.KwOut) ? ParameterPassingMode.Out : ParameterPassingMode.Value;
 
     private bool IsCallTypeArgumentsAhead()
     {
@@ -1823,9 +1860,8 @@ public sealed class Parser
                 var variance = TypeParameterVariance.Invariant;
                 if (Match(TokenKind.KwIn))
                     variance = TypeParameterVariance.Contravariant;
-                else if (Check(TokenKind.Identifier) && Current.Text == "out" && Peek().Kind == TokenKind.Identifier)
+                else if (Match(TokenKind.KwOut))
                 {
-                    Advance();
                     variance = TypeParameterVariance.Covariant;
                 }
                 variances.Add(variance);

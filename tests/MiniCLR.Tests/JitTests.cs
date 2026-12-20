@@ -96,4 +96,32 @@ public sealed class JitTests
         Assert.That(result.JitCalls, Is.Zero);
         Assert.That(output.ToString(), Is.EqualTo("caught"));
     }
+
+    [Test]
+    public void FloatingPointJitPreservesWideValuesBranchesAndConversions()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            float Transform(float input, int n) {
+                float sum = 0.5;
+                for (int i = 0; i < n; i++) { sum += input <= i ? input ** 2.0 : i / 2.0; }
+                return sum;
+            }
+            int Classify(float value) { return value >= 0.0 ? (int)value : 7; }
+            float nan = 0.0 / 0.0;
+            float infinity = 1.0 / 0.0;
+            print(Transform(1.5, 4), ",", Classify(nan), ",", Classify(infinity));
+            """));
+        using var interpretedOutput = new StringWriter();
+        using var compiledOutput = new StringWriter();
+        var interpreted = new VirtualMachine(image, new VirtualMachineOptions { EnableJit = false, Output = interpretedOutput }).Run();
+        var compiled = new VirtualMachine(image, new VirtualMachineOptions { Output = compiledOutput }).Run();
+
+        Assert.That(interpreted.Success, Is.True, interpreted.ErrorMessage);
+        Assert.That(compiled.Success, Is.True, compiled.ErrorMessage);
+        Assert.That(compiledOutput.ToString(), Is.EqualTo("5.5,7,2147483647"));
+        Assert.That(compiledOutput.ToString(), Is.EqualTo(interpretedOutput.ToString()));
+        Assert.That(compiled.InstructionsExecuted, Is.EqualTo(interpreted.InstructionsExecuted));
+        Assert.That(compiled.PeakStackSlots, Is.EqualTo(interpreted.PeakStackSlots));
+        Assert.That(compiled.JitCalls, Is.EqualTo(3));
+    }
 }

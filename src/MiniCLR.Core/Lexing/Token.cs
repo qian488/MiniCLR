@@ -42,6 +42,8 @@ public enum TokenKind
     KwCase,
     KwDefault,
     KwParams,
+    KwRef,
+    KwOut,
     KwWhile,
     KwFor,
     KwForeach,
@@ -111,6 +113,9 @@ public enum TokenKind
     GreaterGreater,
     QuestionQuestion,
     Question,
+
+    KwAsync,
+    KwAwait,
 }
 
 /// <summary>一个词法单元。</summary>

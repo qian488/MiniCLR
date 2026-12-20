@@ -115,6 +115,16 @@ MiniCLR 的中间表示是**三地址风格的栈式字节码**：每条指令�
 | `RemoveDelegate` | — | 弹出两个同类型委托，从左侧移除最后一个匹配的连续调用序列 |
 | `NewObj` | 构造函数索引 | 分配对象、插入接收者、进入构造函数帧 |
 | `NewValue` | 构造函数索引 | 在实参下方预留结构体的零值槽，执行构造函数并在返回时保留全部接收者槽 |
+| `LdLocAddress` / `LdStaticAddress` | 槽位 | 压入指向局部或静态存储的两槽托管位置 |
+| `LdFieldAddress` / `LdElementAddress` | 字段偏移 / 打包的元素子槽区间 | 从对象或数组元素计算可写位置，使用稳定句柄 |
+| `OffsetAddress` | 槽偏移 | 调整栈顶托管位置的偏移 |
+| `LdIndirect` / `StIndirect` | 值槽数 | 从托管位置读取或写入对应槽区间 |
+| `AwaitTask` | 结果槽数 | 等待任务完成，恢复后压入结果或传播异常 |
+| `YieldTask` | `Task` 类型索引 | 压入排入调度队列的让出任务 |
+| `NewQueryCursor` | — | 由查询生产者创建新游标 |
+| `QueryMoveNext` | 游标局部槽 | 恢复生产者执行并压入是否取得当前元素 |
+| `QueryCurrent` | 游标局部槽 | 将游标当前值复制到栈上 |
+| `QueryYield` | 元素槽数 | 保存生产者的执行位置和局部槽，将当前元素交给调用方 |
 | `NewExc` | 异常种类 | 创建内建异常对象 |
 | `Throw` | — | 弹出异常对象并抛出 |
 | `ThrowRuntime` | 内建异常种类 | 直接抛内建异常（如除零） |

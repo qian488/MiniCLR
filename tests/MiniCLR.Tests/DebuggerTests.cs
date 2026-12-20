@@ -185,6 +185,32 @@ public class DebuggerTests
     }
 
     [Test]
+    public void InspectVariablesDereferencesRefParametersAndStructThis()
+    {
+        var (session, vm) = CreateSession("""
+            struct Counter {
+                int value;
+                void Add(ref int change) {
+                    print(change);
+                    value += change;
+                }
+            }
+            Counter c;
+            c.value = 7;
+            int amount = 3;
+            c.Add(ref amount);
+            """);
+        session.AddBreakpoint("Counter.Add", 4);
+        var run = vm.Run();
+
+        Assert.That(run.Success, Is.True, run.ErrorMessage);
+        Assert.That(session.IsPaused, Is.True);
+        var variables = session.InspectVariables();
+        Assert.That(variables.Single(variable => variable.Name == "this").Value, Is.EqualTo("7"));
+        Assert.That(variables.Single(variable => variable.Name == "change").Value, Is.EqualTo("3"));
+    }
+
+    [Test]
     public void InspectVariablesReportsActualValues()
     {
         var (session, vm) = CreateSession();

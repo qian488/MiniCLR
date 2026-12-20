@@ -20,6 +20,9 @@ public enum ConversionOp
 
     /// <summary>引用类型转换，失败得到 null（as）。</summary>
     AsReference,
+
+    BoxValue,
+    UnboxValue,
 }
 
 /// <summary>
@@ -308,6 +311,36 @@ public enum OpCode : byte
 
     /// <summary>执行指定的结构体构造函数并把内联值压入栈。</summary>
     NewValue = 85,
+
+    /// <summary>压入局部变量的托管位置。</summary>
+    LdLocAddress = 86,
+    /// <summary>压入静态字段的托管位置。</summary>
+    LdStaticAddress = 87,
+    /// <summary>从对象引用取得字段的托管位置。</summary>
+    LdFieldAddress = 88,
+    /// <summary>从数组及下标取得元素或其子字段的托管位置。</summary>
+    LdElementAddress = 89,
+    /// <summary>调整栈顶托管位置的槽偏移。</summary>
+    OffsetAddress = 96,
+    /// <summary>从托管位置读取指定宽度的数据。</summary>
+    LdIndirect = 97,
+    /// <summary>向托管位置写入指定宽度的数据。</summary>
+    StIndirect = 98,
+
+    /// <summary>等待栈顶任务，操作数为任务结果槽宽。</summary>
+    AwaitTask = 99,
+
+    /// <summary>创建在下一调度轮完成的任务，操作数为 Task 类型索引。</summary>
+    YieldTask = 100,
+
+    /// <summary>从查询生产者委托创建惰性游标。</summary>
+    NewQueryCursor = 106,
+    /// <summary>游标推进到下一元素，操作数为游标局部槽。</summary>
+    QueryMoveNext = 107,
+    /// <summary>复制游标当前元素，操作数为游标局部槽。</summary>
+    QueryCurrent = 108,
+    /// <summary>挂起查询方法并产出当前元素。</summary>
+    QueryYield = 109,
 }
 
 /// <summary>值种类（打印与类型识别）。</summary>

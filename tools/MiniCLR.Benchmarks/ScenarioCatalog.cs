@@ -57,6 +57,22 @@ internal static class ScenarioCatalog
         },
         new Scenario
         {
+            Name = "float-method",
+            Description = "浮点方法：循环中分支累加两个双槽浮点值",
+            Source = """
+                float Sum(int count, float weight) {
+                    float sum = 0.0;
+                    for (int i = 0; i < count; i++) {
+                        sum += (i & 1) == 0 ? weight : weight * 2.0;
+                    }
+                    return sum;
+                }
+                print(Sum(1000000, 0.5));
+                """,
+            ExpectedOutput = "750000",
+        },
+        new Scenario
+        {
             Name = "fib-recursion",
             Description = "递归调用：朴素 Fib(24)，约 15 万次方法调用",
             Source = """

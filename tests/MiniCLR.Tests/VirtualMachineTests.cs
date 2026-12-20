@@ -9,6 +9,19 @@ namespace MiniCLR.Tests;
 public class VirtualMachineTests
 {
     [Test]
+    public void CharacterIncrementKeepsTheOldValueAndWrapsTheStoredValue()
+    {
+        var output = TestHost.Run("""
+            struct Character { char value; }
+            int high = 65535;
+            Character[] values = new Character[1];
+            values[0].value = (char)high;
+            print((int)values[0].value++, ",", (int)values[0].value, ",", (int)--values[0].value);
+            """);
+        Assert.That(output, Is.EqualTo("65535,0,65535"));
+    }
+
+    [Test]
     public void ShortCircuitOperatorsLeaveOneResultAndOnlyEvaluateTheRequiredBranch()
     {
         var image = ImageBuilder.Build(TestHost.Compile("""

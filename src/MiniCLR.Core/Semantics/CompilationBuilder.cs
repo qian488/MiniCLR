@@ -20,6 +20,12 @@ internal sealed class CompilationBuilder
     private readonly Dictionary<string, TypeDeclaration> _genericTemplates = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ClassInfo> _genericInstances = new(StringComparer.Ordinal);
     private int _genericExpansionDepth;
+    private static readonly TypeDeclaration TaskTemplate = new()
+    {
+        Name = "Task",
+        IsTask = true,
+        TypeParameters = new[] { "T" },
+    };
     private static readonly IReadOnlyDictionary<string, TypeSymbol> EmptyBindings = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
     private readonly List<ClassInfo> _ordered = new();
 
@@ -38,7 +44,7 @@ internal sealed class CompilationBuilder
     {
         _compilation.Imports = imports ?? Array.Empty<string>();
         CreateBuiltInTypes();
-        RegisterGenericTemplates(declarations);
+        RegisterGenericTemplates(declarations.Concat(QueryLibrary.Types).Append(TaskTemplate).ToArray());
         CreateUserTypeShells(declarations);
         InstantiateGenericReferences(declarations, topLevelStatements);
         if (requestedInstances is not null)
@@ -74,7 +80,7 @@ internal sealed class CompilationBuilder
 
         foreach (var info in _ordered)
         {
-            if (info.IsUserDefined && !info.IsEnum && !info.IsDelegate)
+            if (info.IsUserDefined && !info.IsEnum && !info.IsDelegate && !info.IsTask)
             {
                 ConstructorSynthesizer.SynthesizeType(info);
             }
@@ -250,10 +256,12 @@ internal sealed class CompilationBuilder
         var objectType = NewType("object", ClassKind.Class, isBuiltIn: true);
         var stringType = NewType("string", ClassKind.String, isBuiltIn: true);
         var exceptionType = NewType("exception", ClassKind.Exception, isBuiltIn: true);
+        var taskType = NewType("Task", ClassKind.Task, isBuiltIn: true);
 
         objectType.BaseType = null;
         stringType.BaseType = objectType;
         exceptionType.BaseType = objectType;
+        taskType.BaseType = objectType;
 
         _compilation.SetBuiltInRoots(objectType, stringType, exceptionType);
         BuiltInLibrary.DeclareMethods(_compilation, stringType, exceptionType);
@@ -322,12 +330,13 @@ internal sealed class CompilationBuilder
                 continue;
             }
 
-            if (info.IsEnum || info.IsStruct)
+            if (info.IsTask)
             {
-                if (info.IsStruct && (declaration.BaseClass is not null || declaration.Interfaces.Count > 0))
-                    Error(DiagnosticCodes.InvalidConversion, "结构体暂不支持继承或接口。", declaration.Span);
+                info.BaseType = _userTypes[TaskTemplate.Name];
                 continue;
             }
+
+            if (info.IsEnum) continue;
 
             var resolvedInterfaces = new List<ClassInfo>();
             foreach (var typeRef in declaration.Interfaces)
@@ -350,8 +359,10 @@ internal sealed class CompilationBuilder
                 }
             }
 
-            if (info.IsInterface)
+            if (info.IsInterface || info.IsStruct)
             {
+                if (info.IsStruct && declaration.BaseClass is not null)
+                    Error(DiagnosticCodes.InvalidConversion, "结构体不能继承基类。", declaration.BaseClass.Span);
                 info.BaseType = null;
                 info.Interfaces = resolvedInterfaces;
                 continue;
@@ -512,18 +523,27 @@ internal sealed class CompilationBuilder
 
         void ValidateMethod(MethodDeclaration method)
         {
-            Validate(method.ReturnType, TypeParameterVariance.Covariant);
+            Validate(method.ReturnType, TypeParameterVariance.Covariant, method.TypeParameters);
             foreach (var parameter in method.Parameters)
             {
-                Validate(parameter.Type, TypeParameterVariance.Contravariant);
+                var position = parameter.PassingMode == ParameterPassingMode.Value
+                    ? TypeParameterVariance.Contravariant
+                    : TypeParameterVariance.Invariant;
+                Validate(parameter.Type, position, method.TypeParameters);
+            }
+
+            foreach (var constraint in method.TypeConstraints)
+            {
+                if (constraint.RequiredType is { } required)
+                    Validate(required, TypeParameterVariance.Contravariant, method.TypeParameters);
             }
         }
 
-        void Validate(TypeReference reference, TypeParameterVariance position)
+        void Validate(TypeReference reference, TypeParameterVariance position, IReadOnlyList<string>? methodTypeParameters = null)
         {
             if (reference.Name is not { } name) return;
             if (reference.IsArray) position = TypeParameterVariance.Invariant;
-            if (reference.TypeArguments.Count == 0 && variances.TryGetValue(name, out var variance))
+            if (reference.TypeArguments.Count == 0 && methodTypeParameters?.Contains(name) != true && variances.TryGetValue(name, out var variance))
             {
                 if (variance != TypeParameterVariance.Invariant && variance != position)
                 {
@@ -540,7 +560,7 @@ internal sealed class CompilationBuilder
                 var nestedVariance = nestedVariances is not null && i < nestedVariances.Count
                     ? nestedVariances[i]
                     : TypeParameterVariance.Invariant;
-                Validate(reference.TypeArguments[i], (TypeParameterVariance)((int)position * (int)nestedVariance));
+                Validate(reference.TypeArguments[i], (TypeParameterVariance)((int)position * (int)nestedVariance), methodTypeParameters);
             }
         }
     }
@@ -645,6 +665,7 @@ internal sealed class CompilationBuilder
 
     private static ClassKind GetClassKind(TypeDeclaration declaration) => declaration switch
     {
+        { IsTask: true } => ClassKind.Task,
         { IsStruct: true } => ClassKind.Struct,
         { IsDelegate: true } => ClassKind.Delegate,
         { IsEnum: true } => ClassKind.Enum,
@@ -935,6 +956,9 @@ internal sealed class CompilationBuilder
             case UnaryExpression unary:
                 ScanExpression(unary.Operand, bindings, namespaceName);
                 break;
+            case AwaitExpression awaited:
+                ScanExpression(awaited.Operand, bindings, namespaceName);
+                break;
             case PostfixExpression postfix:
                 ScanExpression(postfix.Operand, bindings, namespaceName);
                 break;
@@ -1003,6 +1027,43 @@ internal sealed class CompilationBuilder
                 if (lambda.ExpressionBody is { } expressionBody) ScanExpression(expressionBody, bindings, namespaceName);
                 if (lambda.BlockBody is { } blockBody) ScanStatement(blockBody, bindings, namespaceName);
                 break;
+            case ReferenceArgumentExpression argument:
+                ScanExpression(argument.Target, bindings, namespaceName);
+                break;
+            case OutVariableExpression variable:
+                ScanTypeReference(variable.Type, bindings, namespaceName);
+                break;
+            case QueryExpression query:
+                ScanQuerySource(query.From.Type, query.From.Source);
+                for (var body = query.Body; body is not null; body = body.Continuation)
+                {
+                    foreach (var clause in body.Clauses)
+                    {
+                        switch (clause)
+                        {
+                            case QueryFrom from: ScanQuerySource(from.Type, from.Source); break;
+                            case QueryLet let: ScanExpression(let.Value, bindings, namespaceName); break;
+                            case QueryWhere where: ScanExpression(where.Predicate, bindings, namespaceName); break;
+                            case QueryJoin join:
+                                ScanQuerySource(join.Type, join.Source);
+                                ScanExpression(join.LeftKey, bindings, namespaceName);
+                                ScanExpression(join.RightKey, bindings, namespaceName);
+                                break;
+                            case QueryOrderBy orderBy:
+                                foreach (var key in orderBy.Orderings) ScanExpression(key.Key, bindings, namespaceName);
+                                break;
+                        }
+                    }
+                    ScanExpression(body.Selector, bindings, namespaceName);
+                    if (body.GroupKey is { } groupKey) ScanExpression(groupKey, bindings, namespaceName);
+                }
+                break;
+        }
+
+        void ScanQuerySource(TypeReference? type, Expression source)
+        {
+            if (type is not null) ScanTypeReference(type, bindings, namespaceName);
+            ScanExpression(source, bindings, namespaceName);
         }
     }
 
@@ -1106,19 +1167,27 @@ internal sealed class CompilationBuilder
                 case FieldDeclaration { IsConst: false } field:
                     DeclareField(info, field, fields, staticFields);
                     break;
-                case MethodDeclaration { IsStatic: true, IsVirtual: false, IsOverride: false } method:
+                case MethodDeclaration { IsVirtual: false, IsOverride: false } method:
                     DeclareMethod(info, method, methods, fields, staticFields, interfaceMethods);
                     break;
-                case PropertyDeclaration { IsStatic: true, IsVirtual: false, IsOverride: false } property:
+                case PropertyDeclaration { IsVirtual: false, IsOverride: false } property:
+                    if (property.IsAuto && !property.IsStatic && ResolveType(property.Type, info) is { IsVoid: false } type)
+                    {
+                        var backing = new FieldSymbol(info, "<" + property.Name + ">k__BackingField", type, isStatic: false,
+                            isConst: false, isAutoPropertyBacking: true, MemberVisibility.Private);
+                        fields.Add(backing);
+                        autoPropertyFields[property.Name] = backing;
+                    }
                     DeclareProperty(info, property, properties, fields, staticFields, autoPropertyFields, interfaceMethods);
                     break;
                 default:
-                    Error(DiagnosticCodes.InvalidInitializer, "结构体支持构造函数、字段及普通静态方法和属性。", member.Span);
+                    Error(DiagnosticCodes.InvalidInitializer, "结构体成员不能是常量、虚方法或重写。", member.Span);
                     break;
             }
         }
 
-        if (info.Constructor is null && fields.Any(field => field.Declaration?.Initializer is not null))
+        if (info.Constructor is null && (fields.Any(field => field.Declaration?.Initializer is not null) ||
+            properties.Any(property => !property.IsStatic && property.Declaration?.Initializer is not null)))
         {
             var initializer = new MethodSymbol(info, MethodSymbol.ConstructorName, TypeSymbol.Void, isStatic: false)
             {
@@ -1340,8 +1409,13 @@ internal sealed class CompilationBuilder
         if (!info.IsInterface && (declaration.Name == declaringName ||
             declaringName.EndsWith("." + declaration.Name, StringComparison.Ordinal)))
         {
+            if (declaration.IsAsync)
+            {
+                Error(DiagnosticCodes.InvalidConversion, "构造函数不能使用 async。", declaration.Span);
+                return;
+            }
             var ctorParameters = ResolveParameters(declaration, info);
-            var ctorKey = MethodSymbol.ConstructorName + "/" + string.Join(",", ctorParameters.Select(parameter => parameter.Type.Name));
+            var ctorKey = MethodSymbol.ConstructorName + "/" + string.Join(",", ctorParameters.Select(parameter => parameter.SignatureName));
             if (methods.ContainsKey(ctorKey))
             {
                 Error(DiagnosticCodes.DuplicateDeclaration, "类型 '" + info.Name + "' 中存在重复的构造函数签名。", declaration.Span);
@@ -1377,9 +1451,9 @@ internal sealed class CompilationBuilder
             }
         }
 
-        if (declaration.TypeParameters.Count > 0 && (info.IsInterface || declaration.IsVirtual || declaration.IsOverride))
+        if (declaration.TypeParameters.Count > 0 && declaration.IsStatic && (declaration.IsVirtual || declaration.IsOverride))
         {
-            Error(DiagnosticCodes.InvalidConversion, "泛型方法暂不支持接口或虚分派。", declaration.Span);
+            Error(DiagnosticCodes.DuplicateModifier, "静态泛型方法不能声明为 virtual 或 override。", declaration.Span);
             return;
         }
         var returnType = ResolveType(declaration.ReturnType, info, genericBindings);
@@ -1389,8 +1463,38 @@ internal sealed class CompilationBuilder
         }
 
         var parameters = ResolveParameters(declaration, info, genericBindings);
-        var methodSignature = declaration.Name + "/" + string.Join(",", parameters.Select(parameter => parameter.Type.Name));
-        if (methods.ContainsKey(methodSignature) ||
+        var isGeneric = declaration.TypeParameters.Count > 0;
+        if (declaration.IsAsync)
+        {
+            var openTask = isGeneric && returnType.ClassInfo is null &&
+                declaration.ReturnType is { IsArray: false, Name: { } templateName, TypeArguments.Count: 1 } &&
+                FindGenericTemplate(templateName, info.Declaration?.Namespace) == TaskTemplate.Name;
+            if (!(returnType.ClassInfo?.IsTask == true || openTask) || info.IsInterface || (info.IsStruct && !declaration.IsStatic) ||
+                parameters.Any(parameter => parameter.PassingMode != ParameterPassingMode.Value))
+            {
+                Error(DiagnosticCodes.InvalidConversion, "async 方法必须返回 Task 或 Task<T>，且不能是接口方法、结构体实例方法或包含 ref/out 参数。", declaration.Span);
+                return;
+            }
+        }
+        var symbol = new MethodSymbol(info, declaration.Name, returnType, declaration.IsStatic)
+        {
+            AsyncResultType = declaration.IsAsync ? returnType.ClassInfo?.TaskResultType ?? TypeSymbol.Void : null,
+            Parameters = parameters,
+            Body = declaration.Body,
+            IsUserCode = true,
+            IsVirtual = info.IsInterface || declaration.IsVirtual,
+            IsOverride = declaration.IsOverride,
+            Span = declaration.Span,
+            GenericTypeParameters = declaration.TypeParameters,
+            GenericBindings = genericBindings,
+            GenericConstraints = declaration.TypeConstraints,
+            GenericDeclaration = isGeneric ? declaration : null,
+            GenericSignatureKey = isGeneric ? GenericMethodSignature(declaration, info) : null,
+            GenericReturnSignature = isGeneric ? GenericSignatureType(declaration.ReturnType, declaration, info) : null,
+            GenericConstraintSignatures = isGeneric ? GenericConstraintKeys(declaration, info) : Array.Empty<string>(),
+        };
+
+        if (methods.ContainsKey(symbol.SignatureKey) ||
             IsMemberNameTaken(info, declaration.Name, instanceFields, staticFields, interfaceMethods: null))
         {
             Error(DiagnosticCodes.DuplicateDeclaration, "'" + info.Name + "' 中重复定义了成员 '" + declaration.Name + "'。", declaration.Span);
@@ -1399,7 +1503,10 @@ internal sealed class CompilationBuilder
 
         if (info.IsInterface)
         {
-            if (interfaceMethodSink.Any(contract => contract.Name == declaration.Name && SameParameterTypes(contract.Parameters, parameters)))
+            if (interfaceMethodSink.Any(contract => contract.Name == declaration.Name &&
+                (isGeneric ? contract.GenericDefinition?.SignatureKey == symbol.SignatureKey :
+                    contract.GenericDefinition is null && contract.Parameters.Select(parameter => parameter.SignatureName)
+                        .SequenceEqual(parameters.Select(parameter => parameter.SignatureName)))))
             {
                 Error(DiagnosticCodes.DuplicateDeclaration, "接口 '" + info.Name + "' 中存在重复的方法签名。", declaration.Span);
                 return;
@@ -1415,7 +1522,10 @@ internal sealed class CompilationBuilder
                 Error(DiagnosticCodes.UnexpectedToken, "接口方法不能有方法体。", declaration.Span);
             }
 
-            interfaceMethodSink.Add(new InterfaceMethodSymbol(info, declaration.Name, returnType, parameters));
+            interfaceMethodSink.Add(new InterfaceMethodSymbol(info, declaration.Name, returnType, parameters)
+            {
+                GenericDefinition = isGeneric ? symbol : null,
+            });
             return;
         }
 
@@ -1425,21 +1535,50 @@ internal sealed class CompilationBuilder
             return;
         }
 
-        var symbol = new MethodSymbol(info, declaration.Name, returnType, declaration.IsStatic)
-        {
-            Parameters = parameters,
-            Body = declaration.Body,
-            IsUserCode = true,
-            IsVirtual = declaration.IsVirtual,
-            IsOverride = declaration.IsOverride,
-            Span = declaration.Span,
-            GenericTypeParameters = declaration.TypeParameters,
-            GenericBindings = genericBindings,
-            GenericConstraints = declaration.TypeConstraints,
-            GenericDeclaration = declaration.TypeParameters.Count > 0 ? declaration : null,
-        };
-        methods[methodSignature] = symbol;
+        methods[symbol.SignatureKey] = symbol;
         _compilation.AddMethod(info.Name + "." + declaration.Name + "/" + parameters.Count, symbol);
+    }
+
+    private string GenericMethodSignature(MethodDeclaration method, ClassInfo owner) =>
+        method.Name + "`" + method.TypeParameters.Count + "/" +
+        string.Join(",", method.Parameters.Select(parameter => (parameter.PassingMode == ParameterPassingMode.Value ? string.Empty : "&") +
+            GenericSignatureType(parameter.Type, method, owner)));
+
+    private string[] GenericConstraintKeys(MethodDeclaration method, ClassInfo owner) =>
+        method.TypeConstraints.Select(constraint => TypeParameterPosition(method, constraint.ParameterName) + ":" + constraint.Kind + ":" +
+            (constraint.RequiredType is { } required ? GenericSignatureType(required, method, owner) : string.Empty))
+            .Order(StringComparer.Ordinal).ToArray();
+
+    private string GenericSignatureType(TypeReference reference, MethodDeclaration method, ClassInfo owner)
+    {
+        var name = reference.Name ?? reference.DisplayName.TrimEnd('[', ']');
+        if (reference.TypeArguments.Count == 0)
+        {
+            var position = TypeParameterPosition(method, name);
+            if (position >= 0)
+                name = "!" + position;
+            else if (owner.TypeBindings.TryGetValue(name, out var binding))
+                name = binding.Name;
+            else if (reference.Name is not null)
+                name = Compilation.QualifyTypeName(name, owner.Declaration?.Namespace, _userTypes.ContainsKey, _compilation.Imports);
+        }
+        else
+        {
+            name = (FindGenericTemplate(name, owner.Declaration?.Namespace) ?? name) + "<" +
+                string.Join(", ", reference.TypeArguments.Select(argument => GenericSignatureType(argument, method, owner))) + ">";
+        }
+
+        return reference.IsArray ? name + "[]" : name;
+    }
+
+    private static int TypeParameterPosition(MethodDeclaration method, string name)
+    {
+        for (var i = 0; i < method.TypeParameters.Count; i++)
+        {
+            if (method.TypeParameters[i] == name) return i;
+        }
+
+        return -1;
     }
 
     private IReadOnlyList<ParameterSymbol> ResolveParameters(
@@ -1485,7 +1624,11 @@ internal sealed class CompilationBuilder
                 }
             }
 
-            parameters.Add(new ParameterSymbol(parameter.Name, type, parameter.Span, isParams));
+            if (isParams && parameter.PassingMode != ParameterPassingMode.Value)
+            {
+                Error(DiagnosticCodes.DuplicateModifier, "params 参数不能使用 ref 或 out。", parameter.Span);
+            }
+            parameters.Add(new ParameterSymbol(parameter.Name, type, parameter.Span, isParams, parameter.PassingMode));
         }
 
         return parameters;
@@ -1580,7 +1723,7 @@ internal sealed class CompilationBuilder
             return reference.IsArray ? TypeSymbol.MakeArray(instance.Type) : instance.Type;
         }
 
-        if (_genericTemplates.ContainsKey(typeName))
+        if (_genericTemplates.ContainsKey(typeName) && !_userTypes.ContainsKey(typeName))
         {
             Error(DiagnosticCodes.UndefinedType, "泛型类型 '" + reference.Name + "' 需要类型实参。", reference.Span);
             return null;
@@ -1622,7 +1765,7 @@ internal sealed class CompilationBuilder
                     slot += field.Type.SlotCount;
                 }
 
-                info.InstanceSlotCount = info.IsDelegate ? 3 : slot;
+                info.InstanceSlotCount = info.IsDelegate ? 3 : info.IsTask ? 2 + info.TaskResultType.SlotCount : slot;
                 if (info.InstanceSlotCount > ushort.MaxValue + 1)
                     Error(DiagnosticCodes.InvalidBytecode, "实例字段槽位超过 65536。", info.Span);
             }
@@ -1684,7 +1827,10 @@ internal sealed class CompilationBuilder
             var slot = 0;
             foreach (var method in iface.InterfaceMethods)
             {
-                method.VirtualSlot = slot++;
+                if (method.GenericDefinition is null)
+                {
+                    method.VirtualSlot = slot++;
+                }
             }
 
             iface.InterfaceSlotCount = slot;
@@ -1738,7 +1884,7 @@ internal sealed class CompilationBuilder
                 MethodSymbol? baseMethod = null;
                 for (var baseType = info.BaseType; baseType != null; baseType = baseType.BaseType)
                 {
-                    baseMethod = baseType.FindDeclaredMethods(method.Name).FirstOrDefault(candidate => SameParameterTypes(candidate.Parameters, method.Parameters));
+                    baseMethod = baseType.FindDeclaredMethods(method.Name).FirstOrDefault(candidate => SameMethodParameters(candidate, method));
                     if (baseMethod != null)
                     {
                         break;
@@ -1757,12 +1903,23 @@ internal sealed class CompilationBuilder
                     continue;
                 }
 
-                if (method.IsStatic || !MatchesSignature(method, baseMethod.ReturnType, baseMethod.Parameters))
+                var sameReturnType = method.IsGenericDefinition
+                    ? method.GenericReturnSignature == baseMethod.GenericReturnSignature
+                    : ReferenceEquals(method.ReturnType, baseMethod.ReturnType);
+                if (method.IsStatic || !sameReturnType)
                 {
                     Error(DiagnosticCodes.TypeMismatch, "重写方法 '" + method.Name + "' 的签名必须与基类方法一致。", method.Span);
                     continue;
                 }
 
+                if (method.IsGenericDefinition && method.GenericConstraintSignatures.Count > 0 &&
+                    !method.GenericConstraintSignatures.SequenceEqual(baseMethod.GenericConstraintSource.GenericConstraintSignatures))
+                {
+                    Error(DiagnosticCodes.TypeMismatch, "重写泛型方法 '" + method.Name + "' 的约束必须与基类方法一致。", method.Span);
+                    continue;
+                }
+
+                method.OverriddenMethod = baseMethod;
                 method.VirtualSlot = baseMethod.VirtualSlot;
                 method.IsVirtual = true;
             }
@@ -1774,7 +1931,7 @@ internal sealed class CompilationBuilder
             // 类的虚方法排在接口槽位与基类槽位之后。
             foreach (var method in info.Methods.Values)
             {
-                if (!method.IsVirtual || method.VirtualSlot >= 0 || method.IsOverride)
+                if (!method.IsVirtual || method.VirtualSlot >= 0 || method.IsOverride || method.IsGenericDefinition)
                 {
                     continue;
                 }
@@ -1802,20 +1959,28 @@ internal sealed class CompilationBuilder
         foreach (var info in _ordered.Where(t => !t.IsInterface && t.IsUserDefined))
         {
             var inherited = info.BaseType?.InterfaceImplementations;
+            var inheritedGeneric = info.BaseType?.GenericInterfaceImplementations;
             if (info.Interfaces.Count == 0)
             {
                 info.InterfaceImplementations = inherited;
+                info.GenericInterfaceImplementations = inheritedGeneric;
                 continue;
             }
 
             var implementations = inherited is null
                 ? new Dictionary<int, MethodSymbol>()
                 : new Dictionary<int, MethodSymbol>(inherited);
+            var genericImplementations = inheritedGeneric is null
+                ? new Dictionary<MethodSymbol, MethodSymbol>()
+                : new Dictionary<MethodSymbol, MethodSymbol>(inheritedGeneric);
             foreach (var iface in inherited is null ? info.AllInterfaces : CollectInterfaces(info.Interfaces))
             {
                 foreach (var contract in iface.InterfaceMethods)
                 {
-                    var implementation = info.FindMethodsInHierarchy(contract.Name).FirstOrDefault(candidate => SameParameterTypes(candidate.Parameters, contract.Parameters));
+                    var genericContract = contract.GenericDefinition;
+                    var implementation = info.FindMethodsInHierarchy(contract.Name).FirstOrDefault(candidate => genericContract is not null
+                        ? SameMethodParameters(candidate, genericContract)
+                        : !candidate.IsGenericDefinition && SameParameterTypes(candidate.Parameters, contract.Parameters));
                     if (implementation is null)
                     {
                         Error(
@@ -1834,22 +1999,36 @@ internal sealed class CompilationBuilder
                         continue;
                     }
 
-                    if (!MatchesSignature(implementation, contract.ReturnType, contract.Parameters))
+                    var matches = genericContract is not null
+                        ? implementation.GenericReturnSignature == genericContract.GenericReturnSignature &&
+                          implementation.GenericConstraintSource.GenericConstraintSignatures.SequenceEqual(genericContract.GenericConstraintSignatures)
+                        : MatchesSignature(implementation, contract.ReturnType, contract.Parameters);
+                    if (!matches)
                     {
                         Error(
                             DiagnosticCodes.MissingInterfaceImplementation,
-                            "接口方法 '" + contract.Name + "' 的参数或返回类型不匹配。",
+                            "接口方法 '" + contract.Name + "' 的参数、返回类型或泛型约束不匹配。",
                             implementation.Span);
                         continue;
                     }
 
-                    implementations[iface.InterfaceSlotOffset + contract.VirtualSlot] = implementation;
+                    if (genericContract is not null)
+                        genericImplementations[genericContract] = implementation;
+                    else
+                        implementations[iface.InterfaceSlotOffset + contract.VirtualSlot] = implementation;
                 }
             }
 
             info.InterfaceImplementations = implementations;
+            info.GenericInterfaceImplementations = genericImplementations;
         }
     }
+
+    private static bool SameMethodParameters(MethodSymbol left, MethodSymbol right) =>
+        left.IsGenericDefinition == right.IsGenericDefinition && (left.IsGenericDefinition
+            ? left.SignatureKey == right.SignatureKey && left.Parameters.Select(parameter => parameter.PassingMode)
+                .SequenceEqual(right.Parameters.Select(parameter => parameter.PassingMode))
+            : SameParameterTypes(left.Parameters, right.Parameters));
 
     private static bool MatchesSignature(MethodSymbol method, TypeSymbol returnType, IReadOnlyList<ParameterSymbol> parameters)
     {
@@ -1865,7 +2044,7 @@ internal sealed class CompilationBuilder
 
         for (var i = 0; i < right.Count; i++)
         {
-            if (!ReferenceEquals(left[i].Type, right[i].Type))
+            if (!ReferenceEquals(left[i].Type, right[i].Type) || left[i].PassingMode != right[i].PassingMode)
             {
                 return false;
             }

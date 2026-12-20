@@ -31,6 +31,9 @@ public sealed class LocalVariableSymbol
     /// <summary>是否为参数。</summary>
     public bool IsParameter { get; }
 
+    internal bool IsManagedReference { get; init; }
+    internal bool IsOutParameter { get; init; }
+
     internal CapturedVariable? Capture { get; set; }
 
     /// <summary>源码位置。</summary>
@@ -117,6 +120,17 @@ public sealed class BoundForeachStatement : BoundStatement
 
     /// <summary>是否为字符串遍历（元素为 char）。</summary>
     public bool IsString { get; init; }
+
+    /// <summary>可选的查询生产者，以逐元素游标执行。</summary>
+    public BoundExpression? QueryProducer { get; init; }
+
+    public LocalVariableSymbol? RawElement { get; init; }
+    public BoundExpression? ConvertedElement { get; init; }
+}
+
+public sealed class BoundQueryYieldStatement : BoundStatement
+{
+    public required BoundExpression Value { get; init; }
 }
 
 /// <summary>return。</summary>
@@ -194,7 +208,24 @@ public abstract class BoundExpression : BoundNode
 
     /// <summary>是否为无副作用的表达式（字面量或局部变量读取），可以安全地重复求值。</summary>
     public virtual bool IsPure => false;
+
+    internal bool HasWritableStorage => this switch
+    {
+        BoundLocalReadExpression local => !local.Variable.IsReadOnly,
+        BoundFieldReadExpression field => !field.Field.IsConst,
+        BoundStaticFieldReadExpression field => !field.Field.IsConst,
+        BoundArrayIndexExpression element => !element.IsStringIndex,
+        BoundStructFieldExpression field => field.Receiver.HasWritableStorage,
+        _ => false,
+    };
 }
+
+internal sealed class BoundAwaitExpression : BoundExpression
+{
+    public required BoundExpression Operand { get; init; }
+}
+
+internal sealed class BoundYieldTaskExpression : BoundExpression;
 
 /// <summary>字面量（int / double / bool / char / null）。</summary>
 public sealed class BoundLiteralExpression : BoundExpression
@@ -226,6 +257,18 @@ public sealed class BoundLocalReadExpression : BoundExpression
 
     /// <inheritdoc />
     public override bool IsPure => true;
+}
+
+public sealed class BoundReferenceArgumentExpression : BoundExpression
+{
+    public required BoundExpression Target { get; init; }
+    public required ParameterPassingMode PassingMode { get; init; }
+}
+
+internal sealed class BoundOutVariableExpression : BoundExpression
+{
+    internal required string Name { get; init; }
+    internal bool InferType { get; init; }
 }
 
 /// <summary><c>params</c> 实参打包：创建元素类型为 <see cref="ElementType"/> 的数组并依次写入元素。</summary>
@@ -292,8 +335,10 @@ public sealed class BoundNewStructExpression : BoundExpression
 {
     public MethodSymbol? Constructor { get; init; }
     public IReadOnlyList<BoundExpression> Arguments { get; init; } = Array.Empty<BoundExpression>();
-    public IReadOnlyList<(FieldSymbol Field, BoundExpression Value)> Initializers { get; init; } = Array.Empty<(FieldSymbol, BoundExpression)>();
+    public IReadOnlyList<BoundStructInitializer> Initializers { get; init; } = Array.Empty<BoundStructInitializer>();
 }
+
+public sealed record BoundStructInitializer(FieldSymbol? Field, MethodSymbol? Setter, BoundExpression Value);
 
 /// <summary>静态字段读取。</summary>
 public sealed class BoundStaticFieldReadExpression : BoundExpression
@@ -593,6 +638,8 @@ public sealed class BoundConversionExpression : BoundExpression
 /// <summary>类型转换种类。</summary>
 public enum ConversionKind
 {
+    BoxValue,
+    UnboxValue,
     /// <summary>int 与枚举之间的显式转换，保留槽位值。</summary>
     EnumConversion,
     /// <summary>int → float。</summary>
