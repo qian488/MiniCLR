@@ -211,6 +211,23 @@ public class DebuggerTests
     }
 
     [Test]
+    public void InspectVariablesDereferencesRefLocalWithoutShowingItsOffset()
+    {
+        var (session, vm) = CreateSession("""
+            int number = 7;
+            ref int alias = ref number;
+            print(alias);
+            """);
+        session.AddBreakpoint("<main>", 3);
+        var run = vm.Run();
+
+        Assert.That(run.Success, Is.True, run.ErrorMessage);
+        var alias = session.InspectVariables().Single(variable => variable.Name == "alias");
+        Assert.That(alias.TypeName, Is.EqualTo("ref local"));
+        Assert.That(alias.Value, Is.EqualTo("7"));
+    }
+
+    [Test]
     public void InspectVariablesReportsActualValues()
     {
         var (session, vm) = CreateSession();

@@ -6,6 +6,9 @@ namespace MiniCLR.Vm;
 /// <summary>可执行方法（指令表与元数据）。</summary>
 public sealed class ExecutableMethod
 {
+    internal PrimitiveMethodJit.CacheEntry? ScalarCode;
+    internal VirtualMachine.CompiledBlocks? BasicBlocks;
+
     /// <summary>方法名（完全限定）。</summary>
     public required string Name { get; init; }
 
@@ -15,14 +18,19 @@ public sealed class ExecutableMethod
     /// <summary>返回槽位数（0 表示 void）。</summary>
     public required int ReturnSlotCount { get; init; }
 
+    public bool ReturnsByReference { get; init; }
+
     /// <summary>异步方法对调用方返回的任务类型索引；-1 为同步方法。</summary>
     public int AsyncTaskTypeIndex { get; init; } = -1;
+
+    internal int HostTaskTypeIndex { get; init; } = -1;
 
     public int AsyncResultSlotCount { get; init; }
 
     public int QueryElementSlotCount { get; init; }
     internal IReadOnlyList<int> QueryElementReferences { get; init; } = Array.Empty<int>();
     internal int QueryCursorTypeIndex { get; set; } = -1;
+    internal QueryKeySlot[]? QueryKeySlots { get; init; }
 
     /// <summary>返回类型名（调试显示）。</summary>
     public required string ReturnTypeName { get; init; }
@@ -57,6 +65,8 @@ public sealed class ExecutableMethod
 
     /// <summary>帧槽位中保存托管引用的槽位号（精确 GC 根图）。</summary>
     public IReadOnlyList<int> ReferenceSlots { get; init; } = Array.Empty<int>();
+
+    public IReadOnlyList<int> RefLocalSlots { get; init; } = Array.Empty<int>();
 
     /// <summary>局部变量槽位数（不含参数）。</summary>
     public required int LocalSlotCount { get; init; }
@@ -155,6 +165,8 @@ public sealed class Frame
     internal MulticastInvocation? PendingDelegateInvocation { get; set; }
     internal bool RetryingAwait { get; set; }
     internal ObjectRef QueryCursor { get; set; }
+    internal bool IsDisposingQuery { get; set; }
+    internal VirtualMachine.CompiledBlocks? CompiledCode { get; set; }
 }
 
 internal sealed class MulticastInvocation(IEnumerator<ObjectRef> targets, int argumentEnd)

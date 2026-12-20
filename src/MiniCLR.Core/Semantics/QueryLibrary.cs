@@ -8,6 +8,7 @@ namespace MiniCLR.Core.Semantics;
 internal static class QueryLibrary
 {
     internal static readonly IReadOnlyList<TypeDeclaration> Types = ParseTypes();
+    internal static readonly TypeDeclaration LookupTemplate = Types.Single(type => type.Name == "MiniCLR.QueryLookup");
 
     private static IReadOnlyList<TypeDeclaration> ParseTypes()
     {
@@ -46,6 +47,95 @@ internal static class QueryLibrary
                     QueryGroup(K key, T[] values) {
                         groupKey = key;
                         groupValues = values;
+                    }
+                }
+
+                class QueryBucket<K, T> {
+                    K key;
+                    int hash;
+                    QueryBucket<K, T> collision;
+                    QueryBucket<K, T> next;
+                    T[] items;
+                    int count;
+
+                    QueryBucket(K value, int code) {
+                        key = value;
+                        hash = code;
+                        items = new T[1];
+                    }
+
+                    void Add(T value) {
+                        if (count == items.Length) {
+                            T[] larger = new T[count * 2];
+                            for (int i = 0; i < count; i++) larger[i] = items[i];
+                            items = larger;
+                        }
+                        items[count++] = value;
+                    }
+
+                    T[] CopyItems() {
+                        T[] result = new T[count];
+                        for (int i = 0; i < count; i++) result[i] = items[i];
+                        return result;
+                    }
+                }
+
+                class QueryLookup<K, T> {
+                    private QueryBucket<K, T>[] table;
+                    private QueryBucket<K, T> first;
+                    private QueryBucket<K, T> last;
+                    private int count;
+                    QueryBucket<K, T> First { get { return first; } }
+
+                    QueryLookup() { table = new QueryBucket<K, T>[4]; }
+
+                    // These two bodies are replaced with closed-key intrinsics during compilation.
+                    private static int KeyHash(K key) { return 0; }
+                    private static bool KeysEqual(K left, K right) { return false; }
+
+                    QueryBucket<K, T> Find(K key) { return FindBucket(key, KeyHash(key)); }
+
+                    private QueryBucket<K, T> FindBucket(K key, int hash) {
+                        QueryBucket<K, T> bucket = table[hash & (table.Length - 1)];
+                        while (bucket != null) {
+                            if (bucket.hash == hash && KeysEqual(bucket.key, key)) return bucket;
+                            bucket = bucket.collision;
+                        }
+                        return null;
+                    }
+
+                    void Add(K key, T value) {
+                        int hash = KeyHash(key);
+                        QueryBucket<K, T> bucket = FindBucket(key, hash);
+                        if (bucket == null) {
+                            if (count == table.Length) Grow();
+                            bucket = new QueryBucket<K, T>(key, hash);
+                            int slot = hash & (table.Length - 1);
+                            bucket.collision = table[slot];
+                            table[slot] = bucket;
+                            if (last == null) first = bucket;
+                            else last.next = bucket;
+                            last = bucket;
+                            count++;
+                        }
+                        bucket.Add(value);
+                    }
+
+                    private void Grow() {
+                        QueryBucket<K, T>[] larger = new QueryBucket<K, T>[table.Length * 2];
+                        QueryBucket<K, T> bucket = first;
+                        while (bucket != null) {
+                            int slot = bucket.hash & (larger.Length - 1);
+                            bucket.collision = larger[slot];
+                            larger[slot] = bucket;
+                            bucket = bucket.next;
+                        }
+                        table = larger;
+                    }
+
+                    T[] GetValues(K key) {
+                        QueryBucket<K, T> bucket = Find(key);
+                        return bucket == null ? new T[0] : bucket.CopyItems();
                     }
                 }
 

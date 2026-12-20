@@ -17,6 +17,8 @@ internal sealed record Scenario
 
     /// <summary>GC 自动触发阈值（槽位）；为 null 时使用虚拟机默认值 64K。</summary>
     public int? GcThresholdSlots { get; init; }
+
+    public int? ConcurrentGcMinSlots { get; init; }
 }
 
 /// <summary>内置基准场景集合。</summary>
@@ -157,6 +159,24 @@ internal static class ScenarioCatalog
                 """,
             ExpectedOutput = "77247500",
             GcThresholdSlots = 256,
+        },
+        new Scenario
+        {
+            Name = "gc-concurrent",
+            Description = "后台标记：持有数组和子对象，同时替换引用并丢弃间隙对象",
+            Source = """
+                class Node { int value; Node(int n) { value = n; } }
+                Node[] live = new Node[4000];
+                for (int i = 0; i < live.Length; i++) live[i] = new Node(i);
+                for (int i = 0; i < 40000; i++) {
+                    int[] waste = new int[12];
+                    live[i % live.Length] = new Node(i);
+                }
+                print(live[0].value, ",", live[3999].value);
+                """,
+            ExpectedOutput = "36000,39999",
+            GcThresholdSlots = 8192,
+            ConcurrentGcMinSlots = 8192,
         },
     };
 }

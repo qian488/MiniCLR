@@ -32,11 +32,14 @@ public sealed partial class VirtualMachine : IGcRoots
     private int _sp;
     private int _peakSp;
     private long _instructionCount;
+    private long _nextConcurrentGcPoll = long.MaxValue;
     private long _jitCalls;
     private double[]? _jitDoubleConstants;
     private bool _entryPending;
     private ExecutionResult? _startupFailure;
     private ExecutionResult? _lastFailure;
+    private int _executing;
+    private bool _blocksHostThread;
 
     /// <summary>
     /// 最近一条带有源码行号的已取出指令。运行时异常可能弹出调用栈，
@@ -75,6 +78,7 @@ public sealed partial class VirtualMachine : IGcRoots
         _image = image;
         _options = options ?? new VirtualMachineOptions();
         ArgumentOutOfRangeException.ThrowIfNegative(_options.MaxStackSlots, nameof(VirtualMachineOptions.MaxStackSlots));
+        ArgumentOutOfRangeException.ThrowIfNegative(_options.ConcurrentGcMinSlots, nameof(VirtualMachineOptions.ConcurrentGcMinSlots));
         _memory = new ManagedMemory(Math.Min(4096, _options.GcThresholdSlots));
         _gc = new MarkSweepCollector(_memory, _options.GcThresholdSlots);
         _statics = new StaticStorage();
@@ -304,6 +308,7 @@ public sealed partial class VirtualMachine : IGcRoots
         RuntimeExceptionKind.InvalidCast => "无法将对象转换为目标类型（InvalidCastException）。",
         RuntimeExceptionKind.Assertion => "断言失败（AssertionException）。",
         RuntimeExceptionKind.User => "未指定的异常（Exception）。",
+        RuntimeExceptionKind.OperationCanceled => "异步操作已取消（OperationCanceledException）。",
         _ => "运行时错误。",
     };
 
@@ -316,10 +321,22 @@ public sealed partial class VirtualMachine : IGcRoots
     public int CollectGarbage()
     {
         var collected = _gc.Collect(this);
+        _nextConcurrentGcPoll = long.MaxValue;
+        UpdateCollectionThreshold();
+        return collected;
+    }
+
+    private void UpdateCollectionThreshold()
+    {
         // 下次回收至少达到配置阈值，堆高水位的两倍超过 int 范围时取上限。
         var threshold = Math.Max(_options.GcThresholdSlots, (long)_memory.Heap.HeapSize * 2);
         _gc.AutoCollectionThreshold = (int)Math.Min(int.MaxValue, threshold);
-        return collected;
+    }
+
+    private void PollConcurrentGc(bool wait = false)
+    {
+        if (_gc.TryCompleteConcurrentMark(this, wait)) UpdateCollectionThreshold();
+        _nextConcurrentGcPoll = _gc.IsConcurrentMarkPending ? _instructionCount + 1024 : long.MaxValue;
     }
 
     /// <summary>GC 回收次数。</summary>
@@ -336,6 +353,13 @@ public sealed partial class VirtualMachine : IGcRoots
         if (_asyncScheduler is { } scheduler)
         {
             foreach (var task in scheduler.PendingTasks) yield return task.Index;
+            if (scheduler.Host is { } host)
+            {
+                foreach (var operation in host.Pending.Values)
+                {
+                    if (!operation.Token.IsNull) yield return operation.Token.Index;
+                }
+            }
             foreach (var fiber in scheduler.Fibers)
             {
                 if (ReferenceEquals(fiber, scheduler.Current)) continue;
@@ -427,24 +451,37 @@ public sealed partial class VirtualMachine : IGcRoots
     // ================================================================== 执行入口 ==================================================================
 
     /// <summary>执行程序入口方法。</summary>
-    public ExecutionResult Run()
+    public ExecutionResult Run() => RunCoreAsync(start: true, blocksHostThread: true).GetAwaiter().GetResult();
+
+    /// <summary>执行程序入口方法，异步等待尚未完成的宿主操作。</summary>
+    public Task<ExecutionResult> RunAsync() => RunCoreAsync(start: true, blocksHostThread: false).AsTask();
+
+    /// <summary>从当前暂停位置继续执行（调试器使用；不再压入入口帧）。</summary>
+    public ExecutionResult Resume() => RunCoreAsync(start: false, blocksHostThread: true).GetAwaiter().GetResult();
+
+    /// <summary>从当前暂停位置继续执行，异步等待尚未完成的宿主操作。</summary>
+    public Task<ExecutionResult> ResumeAsync() => RunCoreAsync(start: false, blocksHostThread: false).AsTask();
+
+    private async ValueTask<ExecutionResult> RunCoreAsync(bool start, bool blocksHostThread)
     {
-        if (_startupFailure is not null)
+        if (Interlocked.Exchange(ref _executing, 1) != 0)
         {
-            return _startupFailure;
+            throw new InvalidOperationException("虚拟机正在执行。");
         }
 
-        if (_callStack.Count > 0 && _lastFailure is not null)
+        _blocksHostThread = blocksHostThread;
+        try
         {
-            // 解释器在资源限制或无效字节码处中断时保留现场，避免从半完成的初始化器继续。
-            return _lastFailure;
-        }
+            if (_startupFailure is not null) return _startupFailure;
+            if (_lastFailure is not null && (!start || _callStack.Count > 0)) return _lastFailure;
 
-        if (_callStack.Count == 0 && _asyncScheduler is null)
-        {
-            _entryPending = true;
+            if (start && _callStack.Count == 0 && _asyncScheduler is null) _entryPending = true;
+            return await ExecuteAsync().ConfigureAwait(false);
         }
-        return Execute();
+        finally
+        {
+            Volatile.Write(ref _executing, 0);
+        }
     }
 
     /// <summary>
@@ -558,17 +595,20 @@ public sealed partial class VirtualMachine : IGcRoots
         return false;
     }
 
-    /// <summary>从当前暂停位置继续执行（调试器使用；不再压入入口帧）。</summary>
-    public ExecutionResult Resume() => _startupFailure ?? _lastFailure ?? Execute();
-
-    private ExecutionResult Execute()
+    private async ValueTask<ExecutionResult> ExecuteAsync()
     {
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         var diagnostics = new List<Diagnostic>();
         var success = true;
         try
         {
-            InterpreterLoop();
+            while (!InterpreterLoop() && _asyncScheduler?.Host is { Pending.Count: > 0 } host)
+            {
+                PollConcurrentGc();
+                var ready = host.Completions.Reader.WaitToReadAsync();
+                if (_blocksHostThread) ready.AsTask().GetAwaiter().GetResult();
+                else await ready.ConfigureAwait(false);
+            }
         }
         catch (UncaughtExceptionSignal signal)
         {
@@ -594,11 +634,13 @@ public sealed partial class VirtualMachine : IGcRoots
         catch (VmRuntimeException ex)
         {
             success = false;
+            AbandonAsyncWork();
             diagnostics.Add(CreateRuntimeDiagnostic(ex));
         }
         catch (Exception ex) when (ex is IndexOutOfRangeException or InvalidOperationException or ArithmeticException or FormatException)
         {
             success = false;
+            AbandonAsyncWork();
             diagnostics.Add(new Diagnostic(
                 DiagnosticCodes.InvalidBytecode,
                 DiagnosticSeverity.Error,
@@ -607,6 +649,8 @@ public sealed partial class VirtualMachine : IGcRoots
                 CompilationStage.Execution));
         }
 
+        if (success) PollConcurrentGc(wait: _callStack.Count == 0);
+        else _gc.CancelConcurrentMark();
         stopwatch.Stop();
         var result = new ExecutionResult
         {
@@ -614,8 +658,10 @@ public sealed partial class VirtualMachine : IGcRoots
             Diagnostics = diagnostics,
             InstructionsExecuted = _instructionCount,
             JitCalls = _jitCalls,
+            JitBlocks = _jitBlocks,
             ElapsedMilliseconds = stopwatch.ElapsedMilliseconds,
             CollectionCount = _memory.Heap.CollectionCount,
+            ConcurrentCollections = _gc.ConcurrentCollections,
             LiveObjects = _memory.Heap.LiveObjectCount,
             PeakStackSlots = _peakSp,
         };
@@ -700,6 +746,17 @@ public sealed partial class VirtualMachine : IGcRoots
             Pc = 0,
             IsEntry = isEntry,
         });
+    }
+
+    private void ReturnFromInstruction(Frame frame, bool hasValue)
+    {
+        var width = 0;
+        if (hasValue)
+        {
+            if (frame.Method.ReturnsByReference) ValidateReturnedLocation(frame);
+            width = frame.Method.AsyncTaskTypeIndex >= 0 ? frame.Method.AsyncResultSlotCount : frame.Method.ReturnSlotCount;
+        }
+        if (!ReturnFromFrame(hasValue, width)) _callStack.Clear();
     }
 
     /// <summary>返回：弹出当前帧并把返回值（若有）留给调用者。返回 false 表示程序入口已返回。</summary>

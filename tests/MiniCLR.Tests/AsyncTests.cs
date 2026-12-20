@@ -208,6 +208,222 @@ public sealed class AsyncTests
         Assert.That(output.ToString(), Is.EqualTo("42"));
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task PendingInputYieldsToReadyFibersAndSurvivesCollection(bool concurrentGc)
+    {
+        var program = TestHost.Compile("""
+            async Task Work() { await Task.Yield(); print("ready"); }
+            async Task Read() {
+                string prefix = "|";
+                Task<string> pending = Task.ReadLine();
+                Work();
+                print(prefix, await pending);
+            }
+            await Read();
+            """);
+        var input = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(ImageBuilder.Build(program), new VirtualMachineOptions
+        {
+            Output = output,
+            AsyncReadLine = _ => new ValueTask<string?>(input.Task),
+            GcThresholdSlots = 16,
+            ConcurrentGcMinSlots = concurrentGc ? 16 : 0,
+        });
+
+        var execution = vm.RunAsync();
+        Assert.That(execution.IsCompleted, Is.False);
+        Assert.That(output.ToString(), Is.EqualTo("ready"));
+        if (!concurrentGc) vm.CollectGarbage();
+        input.SetResult("line");
+
+        var result = await execution.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        if (concurrentGc) Assert.That(result.ConcurrentCollections, Is.Positive);
+        Assert.That(output.ToString(), Is.EqualTo("ready|line"));
+    }
+
+    [Test]
+    public async Task CancellationCompletesRequestsEvenIfHostDoesNotStopImmediately()
+    {
+        var program = TestHost.Compile("""
+            CancellationToken token = CancellationToken.Create();
+            Task<string> read = Task.ReadLine(token);
+            Task delay = Task.Delay(-1, token);
+            print(token.IsCancellationRequested());
+            await Task.Yield();
+            token.Cancel();
+            token.Cancel();
+            print(token.IsCancellationRequested());
+            try { await read; } catch (exception e) { print(e.Message.Contains("OperationCanceledException")); }
+            try { await delay; } catch (exception e) { print(e.Message.Contains("OperationCanceledException")); }
+            try { token.ThrowIfCancellationRequested(); } catch (exception e) { print(e.Message.Contains("OperationCanceledException")); }
+            """);
+        var read = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(ImageBuilder.Build(program), new VirtualMachineOptions
+        {
+            Output = output,
+            AsyncReadLine = cancellation =>
+            {
+                cancellation.Register(() => canceled.TrySetResult());
+                return new ValueTask<string?>(read.Task);
+            },
+        });
+
+        try
+        {
+            var result = await vm.RunAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.That(result.Success, Is.True, result.ErrorMessage);
+            Assert.That(output.ToString(), Is.EqualTo("falsetruetruetruetrue"));
+            await canceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            read.TrySetResult("late result");
+        }
+    }
+
+    [Test]
+    public async Task CanceledTokenSkipsHostAndLeavesOtherRequestsUnchanged()
+    {
+        var program = TestHost.Compile("""
+            CancellationToken token = CancellationToken.Create();
+            token.Cancel();
+            try { await Task.ReadLine(token); } catch (exception e) { print(e.Message.Contains("OperationCanceledException")); }
+            delegate Task<string> Read();
+            Read input = Task.ReadLine;
+            print(await input(), await input() == null);
+            await Task.Delay(2);
+            """);
+        var requests = 0;
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(ImageBuilder.Build(program), new VirtualMachineOptions
+        {
+            Output = output,
+            AsyncReadLine = _ => new ValueTask<string?>(++requests == 1 ? "line" : null),
+        });
+
+        var result = await vm.RunAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("truelinetrue"));
+        Assert.That(requests, Is.EqualTo(2));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task HostErrorsPropagateThroughAwait(bool throwSynchronously)
+    {
+        var program = TestHost.Compile("""
+            try { await Task.ReadLine(); } catch (exception e) { print(e.Message); }
+            """);
+        var input = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(ImageBuilder.Build(program), new VirtualMachineOptions
+        {
+            Output = output,
+            AsyncReadLine = _ => throwSynchronously ? throw new IOException("input failed") : new ValueTask<string?>(input.Task),
+        });
+
+        var execution = vm.RunAsync();
+        if (!throwSynchronously)
+        {
+            Assert.That(execution.IsCompleted, Is.False);
+            input.SetException(new IOException("input failed"));
+        }
+        var result = await execution.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("input failed"));
+    }
+
+    [Test]
+    public async Task AnUncaughtScriptErrorCancelsPendingHostOperations()
+    {
+        var program = TestHost.Compile("""
+            Task.ReadLine();
+            throw new exception("script failed");
+            """);
+        var input = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var vm = new VirtualMachine(ImageBuilder.Build(program), new VirtualMachineOptions
+        {
+            AsyncReadLine = cancellation =>
+            {
+                cancellation.Register(() => canceled.TrySetResult());
+                return new ValueTask<string?>(input.Task.WaitAsync(cancellation));
+            },
+        });
+
+        var result = await vm.RunAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(result.Success, Is.False);
+        Assert.That(result.ErrorMessage, Does.Contain("script failed"));
+        await canceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Test]
+    public async Task SynchronousRunWaitsForAsyncInputWithoutCapturingCallerContext()
+    {
+        var program = TestHost.Compile("""
+            print(await Task.ReadLine());
+            await Task.Delay(2);
+            """);
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(ImageBuilder.Build(program), new VirtualMachineOptions
+        {
+            Output = output,
+            AsyncReadLine = async _ =>
+            {
+                Assert.That(SynchronizationContext.Current, Is.Null);
+                await Task.Yield();
+                return "line";
+            },
+        });
+
+        var result = await Task.Run(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+            try { return vm.Run(); }
+            finally { SynchronizationContext.SetSynchronizationContext(null); }
+        }).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("line"));
+    }
+
+    [TestCase(DebugHookResult.PauseBefore)]
+    [TestCase(DebugHookResult.PauseAfter)]
+    public async Task DebugPauseReturnsWhileInputIsStillPending(DebugHookResult pause)
+    {
+        var program = TestHost.Compile("""
+            Task<string> line = Task.ReadLine();
+            await Task.Yield();
+            print(await line);
+            """);
+        var input = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(ImageBuilder.Build(program), new VirtualMachineOptions
+        {
+            Output = output,
+            AsyncReadLine = _ => new ValueTask<string?>(input.Task),
+        });
+        vm.SetDebugHook((_, _, instruction) => instruction.OpCode == MiniCLR.Core.Bytecode.OpCode.AwaitTask
+            ? pause : DebugHookResult.Continue);
+
+        var paused = await vm.RunAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(paused.Success, Is.True, paused.ErrorMessage);
+        Assert.That(vm.CurrentFrame, Is.Not.Null);
+        Assert.That(output.ToString(), Is.Empty);
+        vm.SetDebugHook(null);
+
+        var execution = vm.ResumeAsync();
+        Assert.That(execution.IsCompleted, Is.False);
+        input.SetResult("line");
+        var result = await execution.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(output.ToString(), Is.EqualTo("line"));
+    }
+
     [TestCase("async int Invalid() { return 1; }")]
     [TestCase("Task Invalid() { await Task.Yield(); return null; }")]
     [TestCase("await 1;")]
@@ -216,6 +432,8 @@ public sealed class AsyncTests
     [TestCase("async Task Invalid(ref int x) { return; }")]
     [TestCase("print(await Task.Yield());")]
     [TestCase("Task<int> counterfeit = new Task<int>();")]
+    [TestCase("CancellationToken counterfeit = new CancellationToken();")]
+    [TestCase("await Task.Delay(\"later\");")]
     [TestCase("delegate int Work(); Work value = async () => 1;")]
     public void InvalidAsyncProgramsProduceDiagnostics(string source)
     {

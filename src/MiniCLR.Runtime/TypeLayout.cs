@@ -36,6 +36,8 @@ public sealed class TypeLayoutTable
     /// <summary>取得类型布局。</summary>
     public TypeLayout this[int index] => _layouts[index];
 
+    internal TypeLayout[] Snapshot() => _layouts.ToArray();
+
     /// <summary>注册类型布局，返回其索引。</summary>
     public int Add(TypeLayout layout)
     {

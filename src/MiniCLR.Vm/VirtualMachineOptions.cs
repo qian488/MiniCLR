@@ -17,13 +17,19 @@ public sealed record VirtualMachineOptions
     /// <summary>自动 GC 的初始和最低堆高水位阈值（槽位）；回收后根据当前堆高水位调整。</summary>
     public int GcThresholdSlots { get; init; } = 64 * 1024;
 
+    /// <summary>达到此堆大小时自动 GC 在后台标记。设为 0 时总是同步回收。</summary>
+    public int ConcurrentGcMinSlots { get; init; } = 256 * 1024;
+
     /// <summary>标准输出。</summary>
     public TextWriter Output { get; init; } = TextWriter.Null;
+
+    /// <summary>为 Task.ReadLine 提供异步且可取消的输入；返回 null 表示输入结束。</summary>
+    public Func<CancellationToken, ValueTask<string?>>? AsyncReadLine { get; init; }
 
     /// <summary>是否输出每条指令的执行轨迹（调试用；正式运行请保持关闭）。</summary>
     public bool Trace { get; init; }
 
-    /// <summary>启用标量静态方法的 CLR JIT 后端。其他字节码继续解释执行。</summary>
+    /// <summary>启用 CLR JIT 后端。</summary>
     public bool EnableJit { get; init; } = true;
 }
 
@@ -55,11 +61,17 @@ public sealed class ExecutionResult
     /// <summary>通过 CLR JIT 后端完成的方法调用次数。</summary>
     public long JitCalls { get; init; }
 
+    /// <summary>通过基本块 JIT 完成的执行次数。</summary>
+    public long JitBlocks { get; init; }
+
     /// <summary>实际耗时（毫秒）。</summary>
     public required long ElapsedMilliseconds { get; init; }
 
     /// <summary>GC 回收次数。</summary>
     public required int CollectionCount { get; init; }
+
+    /// <summary>后台标记并完成压缩的回收次数。</summary>
+    public int ConcurrentCollections { get; init; }
 
     /// <summary>活跃对象数。</summary>
     public required int LiveObjects { get; init; }

@@ -45,6 +45,8 @@ public sealed class MethodBody
     /// <summary>帧槽位中保存托管引用的槽位号（含 this、参数和局部变量）。</summary>
     public IReadOnlyList<int> ReferenceSlots { get; init; } = Array.Empty<int>();
 
+    public IReadOnlyList<int> RefLocalSlots { get; init; } = Array.Empty<int>();
+
     /// <summary>异常处理表的数量。</summary>
     public int InstructionCount => Instructions.Count;
 

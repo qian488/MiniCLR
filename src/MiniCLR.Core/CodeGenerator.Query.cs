@@ -14,6 +14,8 @@ internal sealed partial class CodeGenerator
             Emit(OpCode.NewQueryCursor);
             Emit(OpCode.StLoc, cursorSlot);
             Pop(1);
+            _protectedFinallyDepth++;
+            var tryStart = CurrentOffset;
             var conditionTarget = CurrentOffset;
             Emit(OpCode.QueryMoveNext, cursorSlot);
             Push(1);
@@ -33,15 +35,28 @@ internal sealed partial class CodeGenerator
             _breakScopes.Pop();
             Patch(EmitBranch(OpCode.Br), conditionTarget);
 
-            var exitTarget = CurrentOffset;
-            Patch(exitBranch, exitTarget);
-            foreach (var index in loop.BreakPatches) Patch(index, exitTarget);
+            var leave = EmitBranch(OpCode.Leave);
+            Patch(exitBranch, leave);
+            foreach (var index in loop.BreakPatches) Patch(index, leave);
             foreach (var index in loop.ContinuePatches) Patch(index, conditionTarget);
 
+            _protectedFinallyDepth--;
+            var finallyStart = CurrentOffset;
+            Emit(OpCode.QueryDispose, cursorSlot);
             Emit(OpCode.LdcNull);
             Push(1);
             Emit(OpCode.StLoc, cursorSlot);
             Pop(1);
+            Emit(OpCode.EndFinally);
+            _clauses.Add(new ExceptionClause
+            {
+                Kind = ExceptionClauseKind.Finally,
+                Start = tryStart,
+                End = finallyStart,
+                HandlerOffset = finallyStart,
+                HandlerEnd = CurrentOffset,
+            });
+            Patch(leave, CurrentOffset);
         }
 
         private void StoreForeachElement(BoundForeachStatement statement)

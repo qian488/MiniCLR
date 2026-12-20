@@ -10,13 +10,17 @@ public sealed partial class VirtualMachine
 {
     // ================================================================== 解释循环 ==================================================================
 
-    private void InterpreterLoop()
+    // 返回 true 表示调试器请求暂停；等待宿主或执行完毕时返回 false。
+    private bool InterpreterLoop()
     {
         var trace = _options.Trace;
         var maxInstructions = _options.MaxInstructions;
+        var enableBlocks = _image.HasExactReferenceMaps && _options.EnableJit && !trace && maxInstructions == 0;
         while ((_callStack.Count > 0 && _asyncScheduler is not { SwitchRequested: true }) || TryContinueExecution())
         {
+            if (_instructionCount >= _nextConcurrentGcPoll) PollConcurrentGc();
             var frame = Top;
+            if (enableBlocks && _debugHook is null && TryRunCompiledBlock(frame)) continue;
             var instructions = frame.Method.Instructions;
             var pc = frame.Pc;
             if ((uint)pc >= (uint)instructions.Length)
@@ -70,7 +74,7 @@ public sealed partial class VirtualMachine
             {
                 frame.Pc = pc;
                 _instructionCount--;
-                return;
+                return true;
             }
 
             if (maxInstructions > 0 && _instructionCount > maxInstructions)
@@ -90,9 +94,10 @@ public sealed partial class VirtualMachine
 
             if (debugAction == DebugHookResult.PauseAfter)
             {
-                return;
+                return true;
             }
         }
+        return false;
     }
 
     /// <summary>
@@ -114,6 +119,9 @@ public sealed partial class VirtualMachine
                 return;
             case OpCode.QueryYield:
                 YieldQueryValue(frame, instruction.Operand);
+                return;
+            case OpCode.QueryDispose:
+                DisposeQueryCursor(frame, instruction.Operand);
                 return;
             // ---------------------------------------------------------------- 常量 ----------------------------------------------------------------
             case OpCode.Nop:
@@ -146,40 +154,12 @@ public sealed partial class VirtualMachine
 
             // ---------------------------------------------------------------- 变量 ----------------------------------------------------------------
             case OpCode.LdLoc:
-                {
-                    // 操作数低 16 位为槽位号，16~23 位为宽度（float 为 2）。
-                    var address = frame.SlotBase + (instruction.Operand & 0xFFFF);
-                    var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
-                    if (width == 1)
-                    {
-                        PushSlot(_stack[address], _stackReferences[address]);
-                        return;
-                    }
-
-                    EnsureStack(width);
-                    Array.Copy(_stack, address, _stack, _sp, width);
-                    Array.Copy(_stackReferences, address, _stackReferences, _sp, width);
-                    _sp += width;
-                    UpdatePeakStackDepth();
-                    return;
-                }
+                LoadLocal(frame, instruction.Operand);
+                return;
 
             case OpCode.StLoc:
-                {
-                    var address = frame.SlotBase + (instruction.Operand & 0xFFFF);
-                    var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
-                    if (width == 1)
-                    {
-                        CopySlot(--_sp, address);
-                        return;
-                    }
-
-                    var valueStart = _sp - width;
-                    Array.Copy(_stack, valueStart, _stack, address, width);
-                    Array.Copy(_stackReferences, valueStart, _stackReferences, address, width);
-                    _sp = valueStart;
-                    return;
-                }
+                StoreLocal(frame, instruction.Operand);
+                return;
 
             case OpCode.LdArg:
                 {
@@ -236,36 +216,12 @@ public sealed partial class VirtualMachine
 
             // ---------------------------------------------------------------- 字段 ----------------------------------------------------------------
             case OpCode.LdFld:
-                {
-                    var offset = HeapLayout.HeaderSlots + (instruction.Operand & 0xFFFF);
-                    var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
-                    var receiver = PopRef();
-                    CheckNonNull(receiver);
-                    var referenceSlots = GetFieldReferenceSlots(receiver);
-                    for (var i = 0; i < width; i++)
-                    {
-                        PushSlot(_memory.Heap.GetSlot(receiver, offset + i),
-                            referenceSlots.Contains(offset - HeapLayout.HeaderSlots + i));
-                    }
-
-                    return;
-                }
+                LoadField(instruction.Operand);
+                return;
 
             case OpCode.StFld:
-                {
-                    var offset = HeapLayout.HeaderSlots + (instruction.Operand & 0xFFFF);
-                    var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
-                    var valueStart = _sp - width;
-                    var receiver = new ObjectRef(_stack[valueStart - 1]);
-                    CheckNonNull(receiver);
-                    for (var i = 0; i < width; i++)
-                    {
-                        _memory.Heap.SetSlot(receiver, offset + i, _stack[valueStart + i]);
-                    }
-
-                    _sp = valueStart - 1;
-                    return;
-                }
+                StoreField(instruction.Operand);
+                return;
 
             case OpCode.LdSfld:
                 {
@@ -296,35 +252,19 @@ public sealed partial class VirtualMachine
 
             // ---------------------------------------------------------------- 栈 ----------------------------------------------------------------
             case OpCode.Dup:
-                {
-                    var slots = instruction.Operand;
-                    var start = _sp - slots;
-                    for (var i = 0; i < slots; i++)
-                    {
-                        PushSlot(_stack[start + i], _stackReferences[start + i]);
-                    }
-
-                    return;
-                }
+                DuplicateSlots(instruction.Operand);
+                return;
 
             case OpCode.Dup2:
-                {
-                    var start = _sp - 2;
-                    PushSlot(_stack[start], _stackReferences[start]);
-                    PushSlot(_stack[start + 1], _stackReferences[start + 1]);
-                    return;
-                }
+                DuplicateSlots(2);
+                return;
 
             case OpCode.Pop:
-                _sp -= instruction.Operand;
-                if (_sp < 0)
-                {
-                    throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "求值栈下溢。");
-                }
-
+                DropSlots(instruction.Operand);
                 return;
 
             // ---------------------------------------------------------------- 数组 ----------------------------------------------------------------
+
             case OpCode.NewArr:
                 {
                     var length = PopSlot();
@@ -359,55 +299,27 @@ public sealed partial class VirtualMachine
                 }
 
             case OpCode.LdLen:
-                {
-                    // LdLen 消费接收者并压入长度（与代码生成器的栈深度假设一致）。
-                    var reference = PopRef();
-                    if (reference.IsNull)
-                    {
-                        throw new VmRuntimeException(RuntimeExceptionKind.NullReference, "对 null 求 Length（NullReferenceException）。");
-                    }
-
-                    if (_memory.Heap.HasFlag(reference, HeapLayout.FlagString))
-                    {
-                        PushSlot(_memory.Heap.GetString(reference).Length);
-                        return;
-                    }
-
-                    if (_memory.Heap.HasFlag(reference, HeapLayout.FlagArray))
-                    {
-                        PushSlot(_memory.Heap.GetArrayLength(reference));
-                        return;
-                    }
-
-                    throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "对象没有 Length。");
-                }
+                LoadLength();
+                return;
 
             case OpCode.LdElem:
-                {
-                    var index = PopSlot();
-                    var array = PopRef();
-                    PushElement(array, index, 0, Math.Max(1, instruction.Operand));
-                    return;
-                }
+                LoadElementSlotsIntoStack(0, Math.Max(1, instruction.Operand));
+                return;
+
             case OpCode.StElem:
                 StoreElementSlots(0, Math.Max(1, instruction.Operand));
                 return;
 
             case OpCode.LdElemField:
-                {
-                    var offset = instruction.Operand & 0xFFFF;
-                    var width = Math.Max(1, (instruction.Operand >> 16) & 0xFF);
-                    var index = PopSlot();
-                    var array = PopRef();
-                    PushElement(array, index, offset, width);
-                    return;
-                }
+                LoadElementSlotsIntoStack(instruction.Operand & 0xFFFF, Math.Max(1, (instruction.Operand >> 16) & 0xFF));
+                return;
 
             case OpCode.StElemField:
                 StoreElementSlots(instruction.Operand & 0xFFFF, Math.Max(1, (instruction.Operand >> 16) & 0xFF));
                 return;
 
             // ---------------------------------------------------------------- 对象 ----------------------------------------------------------------
+
             case OpCode.NewObj:
                 {
                     // NewObj 的语义：栈上是构造函数实参；分配对象并把接收者插到实参之下，
@@ -527,30 +439,12 @@ public sealed partial class VirtualMachine
                 }
 
             case OpCode.DivI4:
-                {
-                    var right = PopSlot();
-                    var left = PopSlot();
-                    if (right == 0)
-                    {
-                        throw new VmRuntimeException(RuntimeExceptionKind.DivideByZero, DefaultMessage(RuntimeExceptionKind.DivideByZero));
-                    }
-
-                    PushSlot(right == -1 ? unchecked(-left) : left / right);
-                    return;
-                }
+                IntegerDivision(remainder: false);
+                return;
 
             case OpCode.RemI4:
-                {
-                    var right = PopSlot();
-                    var left = PopSlot();
-                    if (right == 0)
-                    {
-                        throw new VmRuntimeException(RuntimeExceptionKind.DivideByZero, DefaultMessage(RuntimeExceptionKind.DivideByZero));
-                    }
-
-                    PushSlot(right == -1 ? 0 : left % right);
-                    return;
-                }
+                IntegerDivision(remainder: true);
+                return;
 
             case OpCode.NegI4:
                 PushSlot(unchecked(-PopSlot()));
@@ -819,23 +713,12 @@ public sealed partial class VirtualMachine
                 return;
 
             case OpCode.Ret:
-                if (!ReturnFromFrame(hasValue: false, returnSlots: 0))
-                {
-                    _callStack.Clear();
-                }
-
+                ReturnFromInstruction(frame, hasValue: false);
                 return;
 
             case OpCode.RetVal:
-                {
-                    var returnSlots = frame.Method.AsyncTaskTypeIndex >= 0 ? frame.Method.AsyncResultSlotCount : frame.Method.ReturnSlotCount;
-                    if (!ReturnFromFrame(hasValue: true, returnSlots: returnSlots))
-                    {
-                        _callStack.Clear();
-                    }
-
-                    return;
-                }
+                ReturnFromInstruction(frame, hasValue: true);
+                return;
 
             case OpCode.AwaitTask:
                 AwaitTask(frame, instruction.Operand);
@@ -1462,8 +1345,8 @@ public sealed partial class VirtualMachine
             return;
         }
 
-        if (_options.EnableJit && !_options.Trace && _debugHook is null && _options.MaxInstructions == 0 &&
-            ActiveCallDepth() < _options.MaxCallDepth && PrimitiveMethodJit.Get(target) is { } jit &&
+        if (target.IsStatic && _options.EnableJit && !_options.Trace && _debugHook is null && _options.MaxInstructions == 0 &&
+            PrimitiveMethodJit.Get(target) is { } jit && ActiveCallDepth() < _options.MaxCallDepth &&
             jit.LastConstantIndex < _image.Doubles.Count &&
             (long)_sp + target.LocalSlotCount + jit.EvaluationSlots <= _options.MaxStackSlots)
         {
@@ -1489,6 +1372,12 @@ public sealed partial class VirtualMachine
     /// </summary>
     private void ExecuteIntrinsic(ExecutableMethod method)
     {
+        if (method.QueryKeySlots is { } keySlots)
+        {
+            ExecuteQueryKeyIntrinsic(method, keySlots);
+            return;
+        }
+
         var parameterSlots = 0;
         foreach (var slotCount in method.ParameterSlotCounts)
         {
@@ -1533,6 +1422,38 @@ public sealed partial class VirtualMachine
 
         switch (method.Intrinsic)
         {
+            case MiniCLR.Core.Semantics.IntrinsicKind.TaskDelay:
+            case MiniCLR.Core.Semantics.IntrinsicKind.TaskReadLine:
+                result = method.Intrinsic == MiniCLR.Core.Semantics.IntrinsicKind.TaskDelay
+                    ? StartHostTask(method, arg1Ref, arg0Int)
+                    : StartHostTask(method, arg0Ref, milliseconds: null);
+                resultIsReference = true;
+                resultSlots = 1;
+                break;
+
+            case MiniCLR.Core.Semantics.IntrinsicKind.CancellationTokenCreate:
+                EnsureStack(1);
+                result = _memory.Heap.Allocate(method.OwnerTypeIndex, 0, 1);
+                resultIsReference = true;
+                resultSlots = 1;
+                break;
+
+            case MiniCLR.Core.Semantics.IntrinsicKind.CancellationTokenCancel:
+                CancelToken(receiver);
+                break;
+
+            case MiniCLR.Core.Semantics.IntrinsicKind.CancellationTokenCheck:
+                result = IsCancellationRequested(receiver);
+                resultSlots = 1;
+                break;
+
+            case MiniCLR.Core.Semantics.IntrinsicKind.CancellationTokenThrow:
+                if (IsCancellationRequested(receiver))
+                {
+                    throw new VmRuntimeException(RuntimeExceptionKind.OperationCanceled, DefaultMessage(RuntimeExceptionKind.OperationCanceled));
+                }
+                break;
+
             // exception 的构造由 NewObj 单独处理（见 OpCode.NewObj 的内建构造函数分支），
             // 这里只处理在已存在的异常对象上调用 Message。
             case MiniCLR.Core.Semantics.IntrinsicKind.ExceptionMessage:
@@ -1760,9 +1681,20 @@ public sealed partial class VirtualMachine
     /// <summary>尝试触发自动 GC（堆高水位超过阈值时回收）。</summary>
     private void MaybeCollect()
     {
-        if (_memory.Heap.HeapSize >= _gc.AutoCollectionThreshold)
+        var heapSize = _memory.Heap.HeapSize;
+        if (_gc.IsConcurrentMarkPending)
         {
-            CollectGarbage();
+            // 对持续分配施加背压，以免后台线程尚未完成时堆无界增长。
+            PollConcurrentGc(wait: heapSize >= (long)_gc.AutoCollectionThreshold * 2);
+        }
+        else if (heapSize >= _gc.AutoCollectionThreshold)
+        {
+            if (_options.ConcurrentGcMinSlots > 0 && heapSize >= _options.ConcurrentGcMinSlots)
+            {
+                _gc.StartConcurrentMark(this);
+                _nextConcurrentGcPoll = _instructionCount + 1024;
+            }
+            else CollectGarbage();
         }
     }
 
@@ -1780,7 +1712,16 @@ public sealed partial class VirtualMachine
         var handler = FindHandler(frame, target);
         if (handler is null)
         {
-            frame.Pc = target;
+            if (frame.IsDisposingQuery && target == frame.Method.Instructions.Length)
+            {
+                CompleteQueryCursor(frame.QueryCursor);
+                _callStack.Pop();
+                _sp = frame.StackBase;
+            }
+            else
+            {
+                frame.Pc = target;
+            }
             return;
         }
 

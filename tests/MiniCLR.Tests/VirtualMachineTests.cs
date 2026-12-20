@@ -9,6 +9,24 @@ namespace MiniCLR.Tests;
 public class VirtualMachineTests
 {
     [Test]
+    public void StringCompoundAssignmentStoresItsResultAndEvaluatesLocationsOnce()
+    {
+        var output = TestHost.Run("""
+            class Holder { string Text { get; set; } }
+            class Global { static int count; }
+            Holder Select(Holder value) { Global.count++; return value; }
+            int Index() { Global.count++; return 0; }
+            Holder holder = new Holder() { Text = "a" };
+            string[] items = new string[1];
+            items[0] = "b";
+            ref string alias = ref items[0];
+            print(Select(holder).Text += 1, ",", items[Index()] += "2", ",", alias += "3");
+            print(",", holder.Text, ",", items[0], ",", Global.count);
+            """);
+        Assert.That(output, Is.EqualTo("a1,b2,b23,a1,b23,2"));
+    }
+
+    [Test]
     public void CharacterIncrementKeepsTheOldValueAndWrapsTheStoredValue()
     {
         var output = TestHost.Run("""

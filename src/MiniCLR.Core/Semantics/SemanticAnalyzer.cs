@@ -48,6 +48,7 @@ internal sealed partial class SemanticAnalyzer
 
         /// <summary>帧槽位中保存托管引用的槽位号（含 this、参数和局部变量）。</summary>
         public required IReadOnlyList<int> ReferenceSlots { get; init; }
+        public IReadOnlyList<int> RefLocalSlots { get; init; } = Array.Empty<int>();
 
         public IReadOnlyList<LocalVariableSymbol> CapturedParameters { get; init; } = Array.Empty<LocalVariableSymbol>();
     }
@@ -260,6 +261,7 @@ internal sealed partial class SemanticAnalyzer
         private readonly List<Scope> _scopes = new();
         private readonly Dictionary<int, string> _slotNames = new();
         private readonly HashSet<int> _referenceSlots = new();
+        private readonly List<int> _refLocalSlots = new();
         private readonly LocalVariableSymbol? _structReceiver;
         private readonly List<LocalVariableSymbol> _parameters = new();
         private readonly MethodBinder? _outer;
@@ -294,7 +296,11 @@ internal sealed partial class SemanticAnalyzer
                 if (method.DeclaringType.IsStruct)
                 {
                     _structReceiver = new LocalVariableSymbol("this", method.DeclaringType.Type, 0,
-                        isReadOnly: false, isParameter: true, method.Span) { IsManagedReference = method.HasManagedReceiver };
+                        isReadOnly: false, isParameter: true, method.Span)
+                    {
+                        IsManagedReference = method.HasManagedReceiver,
+                        ReferenceEscapeDepth = method.HasManagedReceiver ? 0 : 1,
+                    };
                 }
             }
 
@@ -304,6 +310,7 @@ internal sealed partial class SemanticAnalyzer
                 {
                     IsManagedReference = parameter.IsByReference,
                     IsOutParameter = parameter.PassingMode == ParameterPassingMode.Out,
+                    ReferenceEscapeDepth = parameter.PassingMode == ParameterPassingMode.Out ? 1 : 0,
                 };
                 _slotNames[_nextSlot] = parameter.Name;
                 if (parameter.IsByReference) _referenceSlots.Add(_nextSlot);
@@ -339,6 +346,7 @@ internal sealed partial class SemanticAnalyzer
                 LocalSlotCount = _nextSlot - ArgumentSlotsOf(_method),
                 SlotNames = _slotNames,
                 ReferenceSlots = _referenceSlots.Order().ToArray(),
+                RefLocalSlots = _refLocalSlots,
                 CapturedParameters = _parameters.Where(parameter => parameter.Capture is not null).ToArray(),
             };
         }
@@ -504,6 +512,24 @@ internal sealed partial class SemanticAnalyzer
                         }
 
                         var expected = _method.BodyReturnType;
+                        if (_method.ReturnsByReference)
+                        {
+                            if (!returnStatement.IsReferenceReturn || returnStatement.Value is null)
+                            {
+                                Error(DiagnosticCodes.InvalidReturn, "ref 方法必须使用 return ref 返回可写位置。", returnStatement.Span);
+                                return new BoundReturnStatement { Span = returnStatement.Span };
+                            }
+
+                            var location = BindExpression(returnStatement.Value);
+                            if (location is not null) ValidateReferenceLocation(location, expected, maximumScopeDepth: 0, returnStatement.Value.Span);
+                            return new BoundReturnStatement { Expression = location, IsReferenceReturn = true, Span = returnStatement.Span };
+                        }
+
+                        if (returnStatement.IsReferenceReturn)
+                        {
+                            Error(DiagnosticCodes.InvalidReturn, "只有 ref 方法能使用 return ref。", returnStatement.Span);
+                        }
+
                         if (expected.IsVoid)
                         {
                             if (returnStatement.Value != null)
@@ -583,6 +609,11 @@ internal sealed partial class SemanticAnalyzer
 
         private BoundVariableDeclaration? BindVariableDeclaration(VariableDeclarationStatement declaration)
         {
+            if (declaration.IsReference || declaration.HasReferenceInitializer)
+            {
+                return BindReferenceVariable(declaration);
+            }
+
             var inferType = IsImplicitLocalType(declaration.Type);
             var inferredInitializer = inferType && declaration.Initializer is { } initialValue ? BindExpression(initialValue) : null;
             var type = inferType ? inferredInitializer?.Type : ResolveType(declaration.Type);
@@ -632,15 +663,49 @@ internal sealed partial class SemanticAnalyzer
             return new BoundVariableDeclaration { Variable = local, Initializer = initializer, Span = declaration.Span };
         }
 
-        private LocalVariableSymbol AllocateLocal(string name, TypeSymbol type, bool isReadOnly, SourceSpan span)
+        private BoundVariableDeclaration? BindReferenceVariable(VariableDeclarationStatement declaration)
         {
-            var local = new LocalVariableSymbol(name, type, _nextSlot, isReadOnly, isParameter: false, span);
+            if (!declaration.IsReference || !declaration.HasReferenceInitializer || declaration.IsConst || declaration.Initializer is null)
+            {
+                Error(DiagnosticCodes.InvalidInitializer, "ref 局部必须使用 ref 位置初始化，且不能声明为常量。", declaration.Span);
+                return null;
+            }
+
+            if (CurrentScope.TryGet(declaration.Name, out _))
+            {
+                Error(DiagnosticCodes.DuplicateDeclaration, "当前作用域中已经定义了变量 '" + declaration.Name + "'。", declaration.Span);
+                return null;
+            }
+
+            var initializer = BindExpression(declaration.Initializer);
+            if (initializer is null) return null;
+            var type = IsImplicitLocalType(declaration.Type) ? initializer.Type : ResolveType(declaration.Type);
+            if (type is null || !ValidateReferenceLocation(initializer, type, _scopes.Count, declaration.Initializer.Span)) return null;
+            var local = AllocateLocal(declaration.Name, type, isReadOnly: false, declaration.Span,
+                referenceEscapeDepth: ReferenceEscapeDepth(initializer));
+            return new BoundVariableDeclaration { Variable = local, Initializer = initializer, Span = declaration.Span };
+        }
+
+        private LocalVariableSymbol AllocateLocal(string name, TypeSymbol type, bool isReadOnly, SourceSpan span, int? referenceEscapeDepth = null)
+        {
+            var local = new LocalVariableSymbol(name, type, _nextSlot, isReadOnly, isParameter: false, span)
+            {
+                StorageScopeDepth = _scopes.Count,
+                IsManagedReference = referenceEscapeDepth.HasValue,
+                IsRefLocal = referenceEscapeDepth.HasValue,
+                ReferenceEscapeDepth = referenceEscapeDepth ?? 0,
+            };
             _slotNames[_nextSlot] = name;
-            foreach (var offset in type.ReferenceSlotOffsets)
+            if (local.IsRefLocal)
+            {
+                _referenceSlots.Add(_nextSlot);
+                _refLocalSlots.Add(_nextSlot);
+            }
+            else foreach (var offset in type.ReferenceSlotOffsets)
             {
                 _referenceSlots.Add(_nextSlot + offset);
             }
-            _nextSlot += type.SlotCount;
+            _nextSlot += local.IsRefLocal ? 2 : type.SlotCount;
             CurrentScope.Declare(local);
             return local;
         }
@@ -651,6 +716,8 @@ internal sealed partial class SemanticAnalyzer
             if (iterable is not null) iterable = UnwrapQueryGroup(iterable);
             var rawElementType = iterable is null ? null : QueryElementType(iterable) ?? iterable.Type.ElementType ??
                 (iterable.Type.IsString ? TypeSymbol.Char : null);
+            var pattern = rawElementType is null && iterable is not null ? FindEnumeratorPattern(iterable.Type) : null;
+            rawElementType ??= pattern?.Current.ReturnType;
             var elementType = IsImplicitLocalType(statement.ElementType) ? rawElementType ?? TypeSymbol.Error : ResolveType(statement.ElementType);
             if (elementType is null)
             {
@@ -662,33 +729,26 @@ internal sealed partial class SemanticAnalyzer
                 return new BoundBlockStatement { Statements = Array.Empty<BoundStatement>(), Span = statement.Span };
             }
 
-            var isString = false;
             if (!iterable.Type.IsErrorType())
             {
-                if (rawElementType is { } arrayElement)
+                if (rawElementType is { } sourceElement)
                 {
-                    isString = iterable.Type.IsString;
-                    if (!elementType.IsAssignableFrom(arrayElement))
+                    if (pattern is null && !elementType.IsAssignableFrom(sourceElement))
                     {
                         Error(
                             DiagnosticCodes.TypeMismatch,
-                            "foreach 的元素类型 " + elementType + " 与数组元素类型 " + arrayElement + " 不兼容。",
+                            "foreach 的元素类型 " + elementType + " 与序列元素类型 " + sourceElement + " 不兼容。",
                             statement.Span);
                     }
                 }
                 else
                 {
-                    Error(DiagnosticCodes.TypeMismatch, "foreach 只能遍历数组或字符串，实际类型为 " + iterable.Type + "。", statement.Span);
+                    Error(DiagnosticCodes.TypeMismatch, "foreach 需要数组、字符串、查询序列或提供 GetEnumerator、MoveNext 和 Current 的类型，实际类型为 " + iterable.Type + "。", statement.Span);
                 }
             }
 
-            // foreach 的隐藏下标变量 + 用户声明的迭代变量放在同一作用域。
             PushScope();
-            var indexVariable = AllocateLocal("$i", TypeSymbol.Int, isReadOnly: false, statement.Span);
             var variable = AllocateLocal(statement.Variable, elementType, isReadOnly: false, statement.Span);
-            var rawElement = rawElementType is not null && !ReferenceEquals(rawElementType, elementType)
-                ? AllocateLocal("$rawElement", rawElementType, false, statement.Span) : null;
-            var convertedElement = rawElement is null ? null : BindImplicitConversion(QueryRead(rawElement), elementType, statement.Span, "foreach 元素");
             _loopFinallyDepths.Push(_finallyDepth);
             _breakFinallyDepths.Push(_finallyDepth);
             var body = BindStatement(statement.Body) ?? new BoundBlockStatement { Statements = Array.Empty<BoundStatement>(), Span = statement.Body.Span };
@@ -696,13 +756,22 @@ internal sealed partial class SemanticAnalyzer
             _breakFinallyDepths.Pop();
             PopScope();
 
+            if (pattern is not null)
+                return BindEnumeratorLoop(pattern, iterable, current => QueryBlock(statement.Span,
+                    QueryDeclare(variable, BindImplicitConversion(current, elementType, statement.Span, "foreach 元素")), body));
+
+            var indexVariable = QueryTemp(TypeSymbol.Int, statement.Span);
+            var rawElement = rawElementType is not null && !ReferenceEquals(rawElementType, elementType)
+                ? QueryTemp(rawElementType, statement.Span) : null;
+            var convertedElement = rawElement is null ? null : BindImplicitConversion(QueryRead(rawElement), elementType, statement.Span, "foreach 元素");
+
             return new BoundForeachStatement
             {
                 Variable = variable,
                 IndexVariable = indexVariable,
                 Iterable = iterable,
                 Body = body,
-                IsString = isString,
+                IsString = iterable.Type.IsString,
                 QueryProducer = QueryProducer(iterable),
                 RawElement = rawElement,
                 ConvertedElement = convertedElement,
@@ -1121,7 +1190,7 @@ internal sealed partial class SemanticAnalyzer
             TypeSymbol? asyncResult = null;
             if (lambda.IsAsync)
             {
-                if (signature.ReturnType.ClassInfo is not { IsTask: true } task ||
+                if (signature.ReturnsByReference || signature.ReturnType.ClassInfo is not { IsTask: true } task ||
                     signature.Parameters.Any(parameter => parameter.IsByReference))
                 {
                     Error(DiagnosticCodes.InvalidConversion, "async lambda 需要返回 Task 或 Task<T> 且不含 ref/out 参数的委托。", lambda.Span);
@@ -1156,13 +1225,14 @@ internal sealed partial class SemanticAnalyzer
             {
                 Statement statement = (asyncResult ?? signature.ReturnType).IsVoid
                     ? new ExpressionStatement { Expression = expression, Span = expression.Span }
-                    : new ReturnStatement { Value = expression, Span = expression.Span };
+                    : new ReturnStatement { Value = expression, IsReferenceReturn = lambda.IsReferenceExpressionBody, Span = expression.Span };
                 body = new BlockStatement { Statements = new[] { statement }, Span = lambda.Span };
             }
 
             var (closure, constructor) = _analyzer.CreateClosureType();
             var method = new MethodSymbol(closure, "$lambda$" + _analyzer._nextLambdaId++, signature.ReturnType, isStatic: false)
             {
+                ReturnsByReference = signature.ReturnsByReference,
                 AsyncResultType = asyncResult,
                 Parameters = parameters,
                 Body = body,
@@ -1202,7 +1272,8 @@ internal sealed partial class SemanticAnalyzer
         private BoundExpression BindDelegateGroup(IEnumerable<MethodSymbol> candidates, BoundExpression? receiver,
             TypeSymbol target, MethodSymbol signature, SourceSpan span)
         {
-            var matches = candidates.Where(method => !method.IsGenericDefinition && ReferenceEquals(method.ReturnType, signature.ReturnType) &&
+            var matches = candidates.Where(method => !method.IsGenericDefinition && method.ReturnsByReference == signature.ReturnsByReference &&
+                ReferenceEquals(method.ReturnType, signature.ReturnType) &&
                 method.Parameters.Count == signature.Parameters.Count && method.Parameters.Zip(signature.Parameters)
                     .All(pair => ReferenceEquals(pair.First.Type, pair.Second.Type) && pair.First.PassingMode == pair.Second.PassingMode)).ToArray();
             if (matches.Length != 1)
@@ -1367,7 +1438,7 @@ internal sealed partial class SemanticAnalyzer
             if (LookupVariable(name) is not { } variable) return CaptureFromOuter(name, span);
             if (variable.IsManagedReference)
             {
-                Error(DiagnosticCodes.AccessViolation, "不能在闭包内捕获 ref 或 out 参数 '" + name + "'。", span);
+                Error(DiagnosticCodes.AccessViolation, "不能在闭包内捕获 ref/out 变量 '" + name + "'。", span);
                 return null;
             }
             if (variable.Capture is null)
@@ -2033,6 +2104,18 @@ internal sealed partial class SemanticAnalyzer
                 return null!;
             }
 
+            if (assignment.IsReferenceAssignment)
+            {
+                if (assignment.Operator != AssignmentOperator.Assign || target is not BoundLocalReadExpression { Variable.IsRefLocal: true } alias)
+                {
+                    Error(DiagnosticCodes.InvalidAssignmentTarget, "只有 ref 局部可以使用 = ref 重绑定。", assignment.Span);
+                    return target;
+                }
+
+                ValidateReferenceLocation(value, alias.Type, alias.Variable.ReferenceEscapeDepth, value.Span);
+                return new BoundReferenceAssignmentExpression { Variable = alias.Variable, Target = value, Type = alias.Type, Span = assignment.Span };
+            }
+
             if (!IsAssignable(target, assignment.Target.Span, "赋值"))
             {
                 return target;
@@ -2058,9 +2141,13 @@ internal sealed partial class SemanticAnalyzer
             };
 
             var readTarget = ConvertRead(target, target.Type);
-            var operation = BindBinaryOperator(binaryOperator, readTarget, value, assignment.Span);
+            var operation = binaryOperator == BinaryOperator.Add && target.Type.IsString
+                ? Make(BinaryKind.ConcatString, target, ToStringValue(value, assignment.Span), target.Type, assignment.Span)
+                : BindBinaryOperator(binaryOperator, readTarget, value, assignment.Span);
             if (operation is not BoundBinaryExpression binaryExpression)
             {
+                if (operation.Type.IsString)
+                    Error(DiagnosticCodes.TypeMismatch, "字符串拼接的结果不能赋给 " + target.Type + "。", assignment.Span);
                 return operation;
             }
 
@@ -2104,7 +2191,7 @@ internal sealed partial class SemanticAnalyzer
             switch (target)
             {
                 case BoundStructFieldExpression field:
-                    if (field.Receiver is not (BoundStructFieldExpression or BoundLocalReadExpression or BoundFieldReadExpression or BoundStaticFieldReadExpression or BoundArrayIndexExpression))
+                    if (!field.Receiver.HasWritableStorage)
                     {
                         Error(DiagnosticCodes.InvalidAssignmentTarget, "不能修改结构体临时值的字段。", span);
                         return false;
@@ -2149,6 +2236,13 @@ internal sealed partial class SemanticAnalyzer
 
                     return true;
 
+                case BoundCallExpression { Method.ReturnsByReference: true }:
+                case BoundDelegateCallExpression { ReturnsByReference: true }:
+                case BoundReferenceAssignmentExpression:
+                    if (target.HasWritableStorage) return true;
+                    Error(DiagnosticCodes.InvalidAssignmentTarget, "不能写入结构体临时值或只读值返回的位置。", span);
+                    return false;
+
                 case BoundCallExpression call when call.Method.IsAccessor && call.Method.AccessorFor is { Setter: not null }:
                     CheckAccess(call.Method.AccessorFor.Visibility, call.Method.AccessorFor.DeclaringType, span, "属性 '" + call.Method.AccessorFor.Name + "'");
                     if (call.Receiver is { Type.IsStruct: true, HasWritableStorage: false })
@@ -2167,6 +2261,41 @@ internal sealed partial class SemanticAnalyzer
                     return false;
             }
         }
+
+        private bool ValidateReferenceLocation(BoundExpression location, TypeSymbol expected, int maximumScopeDepth, SourceSpan span)
+        {
+            if (expected.IsVoid || !ReferenceEquals(location.Type, expected) || !location.HasWritableStorage)
+            {
+                Error(DiagnosticCodes.InvalidConversion, "ref 位置必须可写且类型与声明完全相同。", span);
+                return false;
+            }
+
+            if (ReferenceEscapeDepth(location) > maximumScopeDepth)
+            {
+                Error(DiagnosticCodes.AccessViolation, "该位置的生命周期太短，不能通过 ref 转义。", span);
+                return false;
+            }
+
+            return true;
+        }
+
+        private int ReferenceEscapeDepth(BoundExpression expression) => expression switch
+        {
+            BoundLocalReadExpression local => local.Variable.IsManagedReference
+                ? local.Variable.ReferenceEscapeDepth : local.Variable.StorageScopeDepth,
+            BoundStructFieldExpression field => ReferenceEscapeDepth(field.Receiver),
+            BoundCallExpression call => Math.Max(call.Receiver is { Type.IsStruct: true } receiver ? ReferenceEscapeDepth(receiver) : 0,
+                ReferenceArgumentEscapeDepth(call.Arguments)),
+            BoundDelegateCallExpression call => ReferenceArgumentEscapeDepth(call.Arguments),
+            BoundReferenceAssignmentExpression assignment => assignment.Variable.ReferenceEscapeDepth,
+            BoundStaticFieldReadExpression or BoundFieldReadExpression or BoundArrayIndexExpression => 0,
+            _ => _scopes.Count,
+        };
+
+        private int ReferenceArgumentEscapeDepth(IReadOnlyList<BoundExpression> arguments) => arguments
+            .OfType<BoundReferenceArgumentExpression>()
+            .Where(argument => argument.PassingMode == ParameterPassingMode.Ref)
+            .Select(argument => ReferenceEscapeDepth(argument.Target)).DefaultIfEmpty(0).Max();
 
         // ---------------------------------------------------------------- 成员访问与调用 ----------------------------------------------------------------
 
@@ -2455,6 +2584,7 @@ internal sealed partial class SemanticAnalyzer
             var boundCall = (BoundCallExpression)BindResolvedCall(signature, null, call.Arguments, call.Callee.Span, call.Span);
             return new BoundDelegateCallExpression
             {
+                ReturnsByReference = signature.ReturnsByReference,
                 Delegate = value,
                 Arguments = boundCall.Arguments,
                 Type = signature.ReturnType,
@@ -2550,6 +2680,7 @@ internal sealed partial class SemanticAnalyzer
             var iface = contract.DeclaringInterface;
             var symbol = new MethodSymbol(iface, contract.Name, contract.ReturnType, isStatic: false)
             {
+                ReturnsByReference = contract.ReturnsByReference,
                 Parameters = contract.Parameters,
                 IsVirtual = true,
                 VirtualSlot = iface.InterfaceSlotOffset + contract.VirtualSlot,
@@ -3123,6 +3254,7 @@ internal sealed partial class SemanticAnalyzer
             var instanceName = template.Name + "<" + argumentNames + ">";
             var instance = new MethodSymbol(template.DeclaringType, instanceName, returnType, template.IsStatic)
             {
+                ReturnsByReference = template.ReturnsByReference,
                 AsyncResultType = template.IsAsync ? returnType.ClassInfo!.TaskResultType : null,
                 Parameters = parameters,
                 Body = template.Body,
@@ -3583,8 +3715,10 @@ internal sealed partial class SemanticAnalyzer
                 return null!;
             }
 
-            var call = BindOverloadedCall(constructors, receiver: null, newExpression.Arguments, newExpression.Span, newExpression.Span);
-            var boundArguments = ((BoundCallExpression)call).Arguments;
+            if (BindOverloadedCall(constructors, receiver: null, newExpression.Arguments, newExpression.Span, newExpression.Span) is not BoundCallExpression call)
+            {
+                return ErrorExpression(type, newExpression.Span);
+            }
 
             // 对象初始化器 { a = 1 }：在构造函数之后按顺序执行赋值（代码生成时插入）。
             var initializers = new List<BoundAssignmentExpression>();
@@ -3598,20 +3732,31 @@ internal sealed partial class SemanticAnalyzer
                     continue;
                 }
 
-                var value = BindExpression(initializer.Value);
+                if (field is null && property is not { IsStatic: false, Setter: not null })
+                {
+                    Error(DiagnosticCodes.InvalidInitializer, "对象初始化器需要可写的实例成员 '" + initializer.MemberName + "'。", initializer.Span);
+                    continue;
+                }
+                if (field is { IsConst: true })
+                {
+                    Error(DiagnosticCodes.CannotAssignConstant, "不能给常量字段 '" + initializer.MemberName + "' 赋值。", initializer.Span);
+                    continue;
+                }
+
+                var targetType = field?.Type ?? property!.Type;
+                var value = BindExpressionWithTarget(initializer.Value, targetType);
                 if (value is null)
                 {
                     continue;
                 }
 
-                var targetType = field?.Type ?? property!.Type;
                 CheckAccess(field?.Visibility ?? property!.Visibility, field?.DeclaringType ?? property!.DeclaringType, initializer.Span, "成员 '" + initializer.MemberName + "'");
                 var converted = BindImplicitConversion(value, targetType, initializer.Value.Span, "初始化器 '" + initializer.MemberName + "'");
                 var target = field != null
                     ? (BoundExpression)new BoundFieldReadExpression { Receiver = new BoundThisExpression { Type = type, Context = _method, Span = initializer.Span }, Field = field, Type = field.Type, Span = initializer.Span }
                     : new BoundCallExpression
                     {
-                        Method = property!.Getter!,
+                        Method = property!.Setter!,
                         Receiver = new BoundThisExpression { Type = type, Context = _method, Span = initializer.Span },
                         Arguments = Array.Empty<BoundExpression>(),
                         IsVirtualCall = property.IsVirtual,
@@ -3624,8 +3769,8 @@ internal sealed partial class SemanticAnalyzer
             return new BoundNewObjectExpression
             {
                 Class = classInfo,
-                Constructor = ((BoundCallExpression)call).Method,
-                Arguments = boundArguments,
+                Constructor = call.Method,
+                Arguments = call.Arguments,
                 Initializers = initializers,
                 Type = type,
                 Span = newExpression.Span,

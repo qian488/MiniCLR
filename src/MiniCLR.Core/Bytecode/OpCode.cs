@@ -341,6 +341,8 @@ public enum OpCode : byte
     QueryCurrent = 108,
     /// <summary>挂起查询方法并产出当前元素。</summary>
     QueryYield = 109,
+    /// <summary>关闭查询游标，执行挂起查询中的清理语句。</summary>
+    QueryDispose = 110,
 }
 
 /// <summary>值种类（打印与类型识别）。</summary>
@@ -385,4 +387,7 @@ public enum RuntimeExceptionKind
 
     /// <summary>用户代码通过 throw 抛出的异常。</summary>
     User = 6,
+
+    /// <summary>异步操作已取消。</summary>
+    OperationCanceled = 7,
 }

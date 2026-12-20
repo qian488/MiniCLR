@@ -16,6 +16,62 @@ public class GarbageCollectorTests
     }
 
     [Test]
+    public void ConcurrentMarkRevisitsMutationsAndNewRootsBeforeCompacting()
+    {
+        var memory = new ManagedMemory(64);
+        var collector = new MarkSweepCollector(memory);
+        var type = memory.Layouts.Add(new TypeLayout { Name = "Node", DataSlots = 1, ReferenceSlots = [0] });
+        var dead = memory.NewString("hole");
+        var owner = memory.NewObject(type, 1);
+        var previous = memory.NewString("previous edge");
+        memory.Heap.SetSlot(owner, HeapLayout.HeaderSlots, previous.Index);
+        var roots = new TestRoots();
+        roots.Handles.Add(owner.Index);
+
+        collector.StartConcurrentMark(roots);
+        var other = memory.NewObject(type, 1);
+        var attached = memory.NewString("new edge");
+        memory.Heap.SetSlot(owner, HeapLayout.HeaderSlots, other.Index);
+        memory.Heap.SetSlot(other, HeapLayout.HeaderSlots, attached.Index);
+        var newRoot = memory.NewString("new root");
+        roots.Handles.Add(newRoot.Index);
+
+        Assert.That(collector.TryCompleteConcurrentMark(roots, wait: true), Is.True);
+        Assert.That(collector.ConcurrentCollections, Is.EqualTo(1));
+        Assert.That(memory.Heap.IsAlive(dead), Is.False);
+        Assert.That(memory.Heap.GetSlot(owner, HeapLayout.HeaderSlots), Is.EqualTo(other.Index));
+        Assert.That(memory.Heap.GetSlot(other, HeapLayout.HeaderSlots), Is.EqualTo(attached.Index));
+        Assert.That(memory.GetString(attached), Is.EqualTo("new edge"));
+        Assert.That(memory.GetString(newRoot), Is.EqualTo("new root"));
+        Assert.That(memory.Heap.IsAlive(previous), Is.True);
+        Assert.That(collector.Collect(roots), Is.EqualTo(1));
+        Assert.That(memory.Heap.IsAlive(previous), Is.False);
+    }
+
+    [Test]
+    public void AutomaticConcurrentCollectionsPreserveRapidlyUpdatedReferenceArrays()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            string[] current = new string[8];
+            for (int i = 0; i < 1000; i++) {
+                current[i % current.Length] = $"entry-{i}";
+                int[] discarded = new int[32];
+            }
+            print(current[0], ",", current[7]);
+            """));
+        using var output = new StringWriter();
+        var vm = new VirtualMachine(image, new VirtualMachineOptions
+        {
+            GcThresholdSlots = 256, ConcurrentGcMinSlots = 1, Output = output,
+        });
+        var result = vm.Run();
+
+        Assert.That(result.Success, Is.True, result.ErrorMessage);
+        Assert.That(result.ConcurrentCollections, Is.GreaterThan(1));
+        Assert.That(output.ToString(), Is.EqualTo("entry-992,entry-999"));
+    }
+
+    [Test]
     public void HeapCollectsUnreachableObjects()
     {
         var memory = new ManagedMemory();

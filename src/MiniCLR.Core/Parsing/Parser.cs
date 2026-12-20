@@ -335,6 +335,7 @@ public sealed partial class Parser
     {
         var start = Current.Span;
         var isAsync = Match(TokenKind.KwAsync);
+        var returnsByReference = Match(TokenKind.KwRef);
         var returnType = ParseTypeReference();
         var name = Expect(TokenKind.Identifier, "顶层函数名");
         var typeParameters = ParseTypeParameters();
@@ -346,6 +347,7 @@ public sealed partial class Parser
             Name = name.Text,
             IsStatic = true,
             IsAsync = isAsync,
+            ReturnsByReference = returnsByReference,
             ReturnType = returnType,
             TypeParameters = typeParameters,
             TypeConstraints = constraints,
@@ -540,6 +542,7 @@ public sealed partial class Parser
 
     private TypeDeclaration ParseDelegateDeclaration(SourceSpan start, MemberVisibility visibility, string? namespaceName)
     {
+        var returnsByReference = Match(TokenKind.KwRef);
         var returnType = ParseTypeReference();
         var name = Expect(TokenKind.Identifier, "委托类型名");
         var variances = new List<TypeParameterVariance>();
@@ -559,6 +562,7 @@ public sealed partial class Parser
             DelegateSignature = new MethodDeclaration
             {
                 Name = name.Text,
+                ReturnsByReference = returnsByReference,
                 ReturnType = returnType,
                 Parameters = parameters,
                 Span = span,
@@ -707,6 +711,7 @@ public sealed partial class Parser
             };
         }
 
+        var returnsByReference = Match(TokenKind.KwRef);
         var type = ParseTypeReference();
 
         if (Check(TokenKind.Identifier) &&
@@ -735,6 +740,7 @@ public sealed partial class Parser
             {
                 Name = nameToken.Text,
                 IsAsync = isAsync,
+                ReturnsByReference = returnsByReference,
                 Visibility = visibility,
                 IsStatic = isStaticMember,
                 IsVirtual = isVirtual,
@@ -755,6 +761,10 @@ public sealed partial class Parser
         }
 
         var memberName = Advance();
+        if (returnsByReference)
+        {
+            Report(DiagnosticCodes.UnexpectedToken, "此处的 ref 只能修饰方法返回值。", start);
+        }
         if (isAsync)
         {
             Report(DiagnosticCodes.UnexpectedToken, "async 只能修饰有方法体的方法。", start);
@@ -1104,14 +1114,15 @@ public sealed partial class Parser
     private bool LooksLikeTopLevelFunction()
     {
         if (Check(TokenKind.KwAsync)) return true;
-        var kind = Current.Kind;
+        var typeOffset = Check(TokenKind.KwRef) ? 1 : 0;
+        var kind = Peek(typeOffset).Kind;
         var isTypeKeyword = kind is TokenKind.KwInt or TokenKind.KwFloat or TokenKind.KwBool or TokenKind.KwString or TokenKind.KwChar or TokenKind.KwVoid;
         if (!isTypeKeyword && kind != TokenKind.Identifier)
         {
             return false;
         }
 
-        var offset = 1;
+        var offset = typeOffset + 1;
         while (Peek(offset).Kind == TokenKind.Dot && Peek(offset + 1).Kind == TokenKind.Identifier)
         {
             offset += 2;
@@ -1154,7 +1165,7 @@ public sealed partial class Parser
         var kind = Current.Kind;
 
         // const 声明：const int N = 3;
-        if (kind == TokenKind.KwConst)
+        if (kind is TokenKind.KwConst or TokenKind.KwRef)
         {
             return true;
         }
@@ -1258,11 +1269,14 @@ public sealed partial class Parser
     {
         var start = Current.Span;
         var isConst = Match(TokenKind.KwConst);
+        var isReference = Match(TokenKind.KwRef);
         var type = ParseTypeReference();
         var nameToken = Expect(TokenKind.Identifier, "变量名");
         Expression? initializer = null;
+        var hasReferenceInitializer = false;
         if (Match(TokenKind.Equal))
         {
+            hasReferenceInitializer = Match(TokenKind.KwRef);
             initializer = ParseExpression();
         }
 
@@ -1272,6 +1286,8 @@ public sealed partial class Parser
             Name = nameToken.Text,
             Type = type,
             IsConst = isConst,
+            IsReference = isReference,
+            HasReferenceInitializer = hasReferenceInitializer,
             Initializer = initializer,
             Span = start.To(end.Span),
         };
@@ -1475,6 +1491,7 @@ public sealed partial class Parser
     {
         var start = Current.Span;
         Advance();
+        var isReference = Match(TokenKind.KwRef);
         Expression? value = null;
         if (!Check(TokenKind.Semicolon))
         {
@@ -1482,7 +1499,7 @@ public sealed partial class Parser
         }
 
         var end = Expect(TokenKind.Semicolon, "分号");
-        return new ReturnStatement { Value = value, Span = start.To(end.Span) };
+        return new ReturnStatement { Value = value, IsReferenceReturn = isReference, Span = start.To(end.Span) };
     }
 
     private Statement ParseTry()
@@ -1559,8 +1576,9 @@ public sealed partial class Parser
         }
 
         Advance();
+        var isReferenceAssignment = Match(TokenKind.KwRef);
         var right = ParseExpression();
-        if (left is not (IdentifierExpression or MemberAccessExpression or IndexExpression))
+        if (left is not (IdentifierExpression or MemberAccessExpression or IndexExpression or CallExpression))
         {
             Report(DiagnosticCodes.InvalidAssignmentTarget, "赋值目标必须是变量、字段或数组元素。", left.Span);
         }
@@ -1569,6 +1587,7 @@ public sealed partial class Parser
         {
             Target = left,
             Operator = assignment.Value,
+            IsReferenceAssignment = isReferenceAssignment,
             Value = right,
             Span = left.Span.To(right.Span),
         };
@@ -1623,8 +1642,10 @@ public sealed partial class Parser
             var body = ParseBlock();
             return new LambdaExpression { IsAsync = isAsync, Parameters = parameters, BlockBody = body, Span = start.To(body.Span) };
         }
+        var isReferenceBody = Match(TokenKind.KwRef);
         var expression = ParseExpression();
-        return new LambdaExpression { IsAsync = isAsync, Parameters = parameters, ExpressionBody = expression, Span = start.To(expression.Span) };
+        return new LambdaExpression { IsAsync = isAsync, Parameters = parameters, ExpressionBody = expression,
+            IsReferenceExpressionBody = isReferenceBody, Span = start.To(expression.Span) };
     }
 
     private Expression ParseTernary()
@@ -1721,7 +1742,7 @@ public sealed partial class Parser
 
         var operand = ParseUnary();
         if (op is UnaryOperator.PreIncrement or UnaryOperator.PreDecrement &&
-            operand is not (IdentifierExpression or MemberAccessExpression or IndexExpression))
+            operand is not (IdentifierExpression or MemberAccessExpression or IndexExpression or CallExpression))
         {
             Report(DiagnosticCodes.InvalidAssignmentTarget, "++/-- 的目标必须是变量、字段或数组元素。", operand.Span);
         }
@@ -1765,7 +1786,7 @@ public sealed partial class Parser
                 case TokenKind.PlusPlus:
                 case TokenKind.MinusMinus:
                     var token = Advance();
-                    if (expression is not (IdentifierExpression or MemberAccessExpression or IndexExpression))
+                    if (expression is not (IdentifierExpression or MemberAccessExpression or IndexExpression or CallExpression))
                     {
                         Report(DiagnosticCodes.InvalidAssignmentTarget, "++/-- 的目标必须是变量、字段或数组元素。", expression.Span);
                     }

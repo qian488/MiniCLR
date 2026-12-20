@@ -165,6 +165,9 @@ internal sealed class OutParameterFlow(
                 VisitExpression(assignment.Value, state);
                 Assign(assignment.Target, state);
                 return;
+            case BoundReferenceAssignmentExpression assignment:
+                VisitExpression(assignment.Target, state);
+                return;
             case BoundCompoundAssignmentExpression assignment:
                 VisitExpression(assignment.Target, state);
                 VisitExpression(assignment.Value, state);

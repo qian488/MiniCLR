@@ -411,6 +411,19 @@ print(value, ",", result); // 5,10
 `out` 可在调用处声明具名变量，例如 `Update(ref value, out var result)`，类型由形参推断。
 写入直接更新原位置，同一位置传给多个参数时共享修改。`out` 参数须在读取前和正常返回前完成赋值。
 
+```csharp
+ref int At(int[] values, int index) { return ref values[index]; }
+int[] values = new int[2];
+ref int alias = ref At(values, 0);
+alias = 7;
+alias = ref At(values, 1);
+alias = 9;
+print(values[0], ",", values[1]); // 7,9
+```
+
+`ref` 局部可用 `= ref` 改绑。`ref` 返回可以来自寿命足够长的字段、数组元素、静态存储或引用参数。
+结构体实例方法可返回接收者的字段引用，其有效范围由接收者的存储位置决定。当前帧的普通局部变量不能作为引用返回。
+
 ## 17. 异步任务
 
 ```csharp
@@ -427,6 +440,17 @@ print(await pending); // 42
 任务结束后，等待处取得返回值或接收异常。挂起跨越 `try`、`catch` 和 `finally` 时，虚拟机保留异常展开与局部变量状态。
 可在顶层语句、异步方法和异步 lambda 中使用 `await`。接口可声明返回任务的方法，并由异步方法实现。
 `async` 方法可声明在类上、顶层或作为结构体静态方法，形参按值传递。
+
+```csharp
+CancellationToken token = CancellationToken.Create();
+Task delay = Task.Delay(5000, token);
+token.Cancel();
+try { await delay; } catch (exception error) { print(error.Message); }
+```
+
+`Task.Delay(milliseconds)` 等待宿主定时器。`Task.ReadLine()` 返回 `Task<string>`，输入结束时结果为 `null`。
+两者都可接收取消令牌。`IsCancellationRequested()` 查询状态，`ThrowIfCancellationRequested()` 在已取消时抛出异常。
+CLI 的 `run` 和 `trace` 从标准输入读行。嵌入应用可设置 `VirtualMachineOptions.AsyncReadLine`，通过 `RunAsync()` 或 `ResumeAsync()` 异步等待宿主完成。
 
 ## 18. 查询表达式
 
@@ -448,4 +472,6 @@ foreach (var value in query) print(value, " "); // 8 6
 查询可使用重复的 `from`、过滤 `where`、投影 `select`、值绑定 `let`、等值 `join`、分组 `group ... by`、
 多键稳定排序 `orderby`，以及 `into` 继续子句。`join ... into` 产生匹配项数组，`group ... by` 产生带 `Key` 和 `Values` 的可遍历分组。
 首个源在创建查询时求值，其余查询逻辑在 `foreach` 或 `ToArray()` 时执行。每次枚举取得独立游标，`break` 会停止后续元素求值。
-排序、分组和连接按操作需要缓冲输入。连接键使用共同类型，忽略内侧空引用键。字符串键按序数比较。
+排序、分组和连接按操作需要缓冲输入。分组和连接通过哈希表查找键并保持源顺序。连接键使用共同类型，忽略内侧空引用键。字符串键按序数比较。
+用户类型可通过无参 `GetEnumerator()` 返回枚举器。枚举器提供 `bool MoveNext()` 和可读的 `Current` 属性，以及可选的 `void Dispose()`。
+查询和 `foreach` 都可使用这种类型，退出循环时会清理枚举器，包括 `break`、提前返回和异常传播。

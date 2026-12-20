@@ -19,6 +19,7 @@ public sealed class ManagedHeap
     private readonly List<string?> _strings = new();
     private readonly Stack<int> _freeStringSlots = new();
     private int _gcCount;
+    private HashSet<int>? _changedDuringMark;
 
     /// <summary>创建一个托管堆。</summary>
     public ManagedHeap(int initialSlots = 65536)
@@ -137,7 +138,11 @@ public sealed class ManagedHeap
     public int GetSlot(ObjectRef reference, int offset) => GetObjectSlots(reference)[offset];
 
     /// <summary>写入对象的第 <paramref name="offset"/> 个槽。</summary>
-    public void SetSlot(ObjectRef reference, int offset, int value) => GetObjectSlots(reference)[offset] = value;
+    public void SetSlot(ObjectRef reference, int offset, int value)
+    {
+        GetObjectSlots(reference)[offset] = value;
+        _changedDuringMark?.Add(reference.Index);
+    }
 
     internal Span<int> GetObjectSlots(ObjectRef reference)
     {
@@ -214,6 +219,7 @@ public sealed class ManagedHeap
         ReleaseString(start, _slots[start + HeapLayout.SyncSlot]);
         Array.Clear(_slots, start, size);
         _slots[start + HeapLayout.TypeSlot] = HeapLayout.DeadTypeMarker;
+        _changedDuringMark?.Add(reference.Index);
     }
 
     private void ReleaseString(int start, int flags)
@@ -232,12 +238,40 @@ public sealed class ManagedHeap
     /// <summary>
     /// 删除已由 <see cref="ClearObject"/> 清除的对象并压缩堆，返回删除的对象数。
     /// </summary>
-    public int RemoveDeadObjects() => Compact(sweepUnmarked: false);
+    public int RemoveDeadObjects() => Compact(live: null);
 
-    /// <summary>清除未标记对象，并将存活对象移到堆的起始区域。</summary>
-    internal int CompactUnmarked() => Compact(sweepUnmarked: true);
+    internal int CompactLiveSet(bool[] live) => Compact(live);
 
-    private int Compact(bool sweepUnmarked)
+    internal int HandleCapacity => _nextHandle;
+
+    internal HeapSnapshot StartSnapshotMark()
+    {
+        var snapshot = new HeapSnapshot(_slots.AsSpan(0, _top).ToArray(), _objects.ToArray(),
+            _handleToIndex.AsSpan(0, _nextHandle).ToArray());
+        _changedDuringMark = new HashSet<int>();
+        return snapshot;
+    }
+
+    internal HashSet<int>? StopSnapshotMark()
+    {
+        var changed = _changedDuringMark;
+        _changedDuringMark = null;
+        return changed;
+    }
+
+    internal sealed class HeapSnapshot(int[] slots, (int Handle, int Start, int Size)[] objects, int[] handles)
+    {
+        internal int HandleCapacity => handles.Length;
+
+        internal ReadOnlySpan<int> GetObjectSlots(ObjectRef reference)
+        {
+            if ((uint)reference.Index >= (uint)handles.Length || handles[reference.Index] <= 0) return [];
+            var (_, start, size) = objects[handles[reference.Index] - 1];
+            return slots.AsSpan(start, size);
+        }
+    }
+
+    private int Compact(bool[]? live)
     {
         var count = _objects.Count;
         var survivors = 0;
@@ -246,7 +280,7 @@ public sealed class ManagedHeap
         {
             var (handle, start, size) = _objects[read];
             var flags = _slots[start + HeapLayout.SyncSlot];
-            if (IsCleared(start, flags) || (sweepUnmarked && (flags & HeapLayout.FlagMarked) == 0))
+            if (IsCleared(start, flags) || (live is not null && !live[handle]))
             {
                 ReleaseString(start, flags);
                 _handleToIndex[handle] = -_firstFreeHandle;
@@ -254,7 +288,7 @@ public sealed class ManagedHeap
                 continue;
             }
 
-            if (sweepUnmarked)
+            if (live is not null && (flags & HeapLayout.FlagMarked) != 0)
             {
                 _slots[start + HeapLayout.SyncSlot] = flags & ~HeapLayout.FlagMarked;
             }
@@ -298,23 +332,4 @@ public sealed class ManagedHeap
         }
     }
 
-    /// <summary>标记首次发现的存活对象，避免把重复引用压入标记栈。</summary>
-    internal bool TryMark(ObjectRef reference)
-    {
-        var index = FindObjectIndex(reference);
-        if (index < 0)
-        {
-            return false;
-        }
-
-        var start = _objects[index].Start;
-        var flags = _slots[start + HeapLayout.SyncSlot];
-        if ((flags & HeapLayout.FlagMarked) != 0 || IsCleared(start, flags))
-        {
-            return false;
-        }
-
-        _slots[start + HeapLayout.SyncSlot] = flags | HeapLayout.FlagMarked;
-        return true;
-    }
 }

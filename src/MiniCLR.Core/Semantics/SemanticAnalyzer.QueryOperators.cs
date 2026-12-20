@@ -10,96 +10,90 @@ internal sealed partial class SemanticAnalyzer
         private Func<BoundStatement, BoundStatement> BindQueryJoin(QueryJoin join, List<LocalVariableSymbol> variables,
             List<BoundStatement> statements)
         {
-            var leftKey = BindQueryValue(join.LeftKey);
+            var leftKey = BindQueryValue(join.LeftKey, preserveNull: true);
             var rangeScope = CurrentScope;
-            var innerStatements = new List<BoundStatement>();
             _scopes[^1] = new Scope();
-            BoundExpression rows;
             TypeSymbol innerType;
-            FieldSymbol[] fields;
+            ClassInfo lookupType;
+            BoundExpression lookup;
+            BoundStatement populate;
             try
             {
                 if (BindExpression(join.Source) is not { } source) return next => next;
-                var (sequence, elementType) = BindQuerySource(source);
+                var (sequence, elementType, pattern) = BindQuerySource(source);
                 innerType = join.Type is { } annotation ? ResolveType(annotation) ?? TypeSymbol.Error : elementType;
                 var inner = DeclareRangeVariable(join.Name, innerType, join.Span);
-                var key = BindQueryValue(join.RightKey);
+                var key = BindQueryValue(join.RightKey, preserveNull: true);
+                if (innerType.IsErrorType() || leftKey.Type.IsErrorType() || key.Type.IsErrorType()) return next => next;
                 var keyType = key.Type.IsAssignableFrom(leftKey.Type) ? key.Type : leftKey.Type;
+                if (keyType.IsNullType() && !key.Type.IsNullType()) keyType = key.Type;
+                if (keyType.IsNullType()) keyType = _compilation.ObjectType.Type;
                 leftKey = BindImplicitConversion(leftKey, keyType, leftKey.Span, "join 左键");
                 var rightKey = BindImplicitConversion(key, keyType, key.Span, "join 右键");
                 var cachedKey = QueryTemp(keyType, key.Span);
-                var row = CreateQueryRow(join.Span, [QueryRead(inner), QueryRead(cachedKey)], out fields);
-                rows = CollectQueryValues(row, innerStatements, append => QueryForEach(sequence, elementType, value => QueryBlock(join.Span,
+                lookupType = GetQueryType("QueryLookup", join.Span, keyType, innerType);
+                var local = QueryTemp(lookupType.Type, join.Span);
+                statements.Add(QueryDeclare(local, new BoundNullExpression { Type = lookupType.Type, Span = join.Span }));
+                lookup = QueryRead(local);
+                var add = QueryEvaluate(QueryCall(lookupType.FindDeclaredMethods("Add").Single(), lookup, join.Span,
+                    QueryRead(cachedKey), QueryRead(inner)));
+                var readInner = QueryForEach(sequence, elementType, value => QueryBlock(join.Span,
                     QueryDeclare(inner, BindExplicitConversion(value, innerType, join.Span)),
-                    QueryDeclare(cachedKey, rightKey), keyType.IsReferenceLike ? QueryIf(QueryIsNotNull(QueryRead(cachedKey)), append) : append)));
+                    QueryDeclare(cachedKey, rightKey), keyType.IsReferenceLike ? QueryIf(QueryIsNotNull(QueryRead(cachedKey)), add) : add), pattern);
+                var uninitialized = MakeUnary(UnaryKind.LogicalNot, QueryIsNotNull(lookup), TypeSymbol.Bool, join.Span);
+                populate = QueryIf(uninitialized, QueryBlock(join.Span, QueryAssign(lookup, QueryNew(lookupType, join.Span)), readInner));
             }
             finally
             {
                 _scopes[^1] = rangeScope;
             }
 
-            var builtIndex = QueryTemp(TypeSymbol.Bool, join.Span);
-            statements.Add(QueryDeclare(builtIndex, new BoundLiteralExpression { Value = false, Type = TypeSymbol.Bool, Span = join.Span }));
-            innerStatements.Add(QueryAssign(QueryRead(builtIndex), new BoundLiteralExpression { Value = true, Type = TypeSymbol.Bool, Span = join.Span }));
-            var buildIndex = QueryIf(MakeUnary(UnaryKind.LogicalNot, QueryRead(builtIndex), TypeSymbol.Bool, join.Span),
-                QueryBlock(join.Span, innerStatements.ToArray()));
-            var outerKey = QueryTemp(leftKey.Type, join.LeftKey.Span);
             if (join.Into is null)
             {
                 var inner = DeclareRangeVariable(join.Name, innerType, join.Span);
                 variables.Add(inner);
-                return next => QueryBlock(join.Span, buildIndex, QueryDeclare(outerKey, leftKey),
-                    QueryForEach(rows, rows.Type.ElementType!, row => QueryIf(QueryKeysEqual(QueryRead(outerKey), QueryField(row, fields[1])),
-                        QueryBlock(join.Span, QueryDeclare(inner, QueryField(row, fields[0])), next))));
+                var find = QueryCall(lookupType.FindDeclaredMethods("Find").Single(), lookup, join.Span, leftKey);
+                var bucket = QueryTemp(find.Type, join.Span);
+                var index = QueryTemp(TypeSymbol.Int, join.Span);
+                var bucketRead = QueryRead(bucket);
+                return next => QueryBlock(join.Span, populate, QueryDeclare(bucket, find),
+                    QueryIf(QueryIsNotNull(bucketRead), QueryFor(index, QueryInt(0, join.Span), QueryLookupField(bucketRead, "count"),
+                        QueryBlock(join.Span, QueryDeclare(inner, QueryItem(QueryLookupField(bucketRead, "items"), QueryRead(index))), next))));
             }
 
             var group = DeclareRangeVariable(join.Into, TypeSymbol.MakeArray(innerType), join.Span);
             variables.Add(group);
-            return next =>
-            {
-                var groupStatements = new List<BoundStatement> { buildIndex, QueryDeclare(outerKey, leftKey) };
-                var buffer = new QueryBuffer(this, innerType, groupStatements, join.Span);
-                groupStatements.Add(QueryForEach(rows, rows.Type.ElementType!, row =>
-                    QueryIf(QueryKeysEqual(QueryRead(outerKey), QueryField(row, fields[1])), buffer.Append(QueryField(row, fields[0])))));
-                groupStatements.Add(QueryDeclare(group, buffer.ToArray(groupStatements)));
-                groupStatements.Add(next);
-                return QueryBlock(join.Span, groupStatements.ToArray());
-            };
+            var matches = QueryCall(lookupType.FindDeclaredMethods("GetValues").Single(), lookup, join.Span, leftKey);
+            return next => QueryBlock(join.Span, populate, QueryDeclare(group, matches), next);
         }
 
-        private BoundExpression BindQueryGrouping(Expression expression, BoundExpression selected, List<BoundStatement> statements,
+        private (BoundExpression Group, Func<BoundStatement, BoundStatement> Iterate) BindQueryGrouping(Expression expression,
+            BoundExpression selected, List<BoundStatement> statements,
             Func<BoundStatement, BoundStatement> wrap)
         {
             var key = BindQueryValue(expression);
-            if (selected.Type.IsErrorType() || key.Type.IsErrorType()) return ErrorExpression(TypeSymbol.Error, expression.Span);
+            if (selected.Type.IsErrorType() || key.Type.IsErrorType())
+                return (ErrorExpression(TypeSymbol.Error, expression.Span), next => next);
+
             var groupType = GetQueryType("QueryGroup", expression.Span, key.Type, selected.Type);
             var span = expression.Span;
-            var row = CreateQueryRow(span, [key, selected], out var fields);
-            var rows = CollectQueryValues(row, statements, wrap);
-            var count = QueryLength(rows);
-            var groups = new QueryBuffer(this, groupType.Type, statements, span);
-            var seen = QueryTemp(TypeSymbol.MakeArray(TypeSymbol.Bool), span);
-            statements.Add(QueryDeclare(seen, QueryArray(TypeSymbol.Bool, count)));
+            var lookupType = GetQueryType("QueryLookup", span, key.Type, selected.Type);
+            var lookup = QueryTemp(lookupType.Type, span);
+            var lookupRead = QueryRead(lookup);
+            statements.Add(QueryDeclare(lookup, QueryNew(lookupType, span)));
+            statements.Add(wrap(QueryEvaluate(QueryCall(lookupType.FindDeclaredMethods("Add").Single(), lookupRead, span, key, selected))));
 
-            var i = QueryTemp(TypeSymbol.Int, span);
-            var j = QueryTemp(TypeSymbol.Int, span);
-            var groupKey = QueryTemp(key.Type, span);
-            var groupStatements = new List<BoundStatement>
+            var first = QueryCall(lookupType.FindProperty("First")!.Getter!, lookupRead, span);
+            var bucket = QueryTemp(first.Type, span);
+            var bucketRead = QueryRead(bucket);
+            var items = QueryCall(first.Type.ClassInfo!.FindDeclaredMethods("CopyItems").Single(), bucketRead, span);
+            var group = QueryNew(groupType, span, QueryLookupField(bucketRead, "key"), items);
+            return (group, next => QueryBlock(span, QueryDeclare(bucket, first), new BoundWhileStatement
             {
-                QueryDeclare(groupKey, QueryField(QueryItem(rows, QueryRead(i)), fields[0])),
-            };
-            var members = new QueryBuffer(this, selected.Type, groupStatements, span);
-            var candidate = QueryItem(rows, QueryRead(j));
-            var seenItem = QueryItem(QueryRead(seen), QueryRead(j));
-            var seenMember = new BoundLiteralExpression { Value = true, Type = TypeSymbol.Bool, Span = span };
-            groupStatements.Add(QueryFor(j, QueryRead(i), count,
-                QueryIf(QueryKeysEqual(QueryRead(groupKey), QueryField(candidate, fields[0])), QueryBlock(span,
-                    QueryAssign(seenItem, seenMember), members.Append(QueryField(candidate, fields[1]))))));
-            groupStatements.Add(groups.Append(QueryNew(groupType, span, QueryRead(groupKey), members.ToArray(groupStatements))));
-            statements.Add(QueryFor(i, QueryInt(0, span), count,
-                QueryIf(MakeUnary(UnaryKind.LogicalNot, QueryItem(QueryRead(seen), QueryRead(i)), TypeSymbol.Bool, span),
-                    QueryBlock(span, groupStatements.ToArray()))));
-            return groups.ToArray(statements);
+                Span = span,
+                Condition = QueryIsNotNull(bucketRead),
+                Body = QueryBlock(span, next, QueryAssign(bucketRead, QueryLookupField(bucketRead, "next"))),
+            }));
         }
 
         private Func<BoundStatement, BoundStatement> BindQueryOrderBy(QueryOrderBy order, List<LocalVariableSymbol> variables,
@@ -250,6 +244,12 @@ internal sealed partial class SemanticAnalyzer
 
         private static BoundExpression QueryField(BoundExpression row, FieldSymbol field) =>
             new BoundStructFieldExpression { Receiver = row, Field = field, Type = field.Type, Span = row.Span };
+
+        private static BoundExpression QueryLookupField(BoundExpression receiver, string name)
+        {
+            var field = receiver.Type.ClassInfo!.FindField(name, isStatic: false)!;
+            return new BoundFieldReadExpression { Receiver = receiver, Field = field, Type = field.Type, Span = receiver.Span };
+        }
 
         private static BoundExpression QueryIsNotNull(BoundExpression value) => QueryBinary(BinaryKind.NotEqualReference, value,
             new BoundNullExpression { Type = TypeSymbol.Null, Span = value.Span }, TypeSymbol.Bool);

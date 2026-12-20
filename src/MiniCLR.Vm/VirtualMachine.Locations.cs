@@ -5,7 +5,7 @@ namespace MiniCLR.Vm;
 
 public sealed partial class VirtualMachine
 {
-    private const int StackLocation = 0;
+    private const int StackLocation = -2;
     private const int StaticLocation = -1;
 
     /// <summary>读取托管位置引用的值的第一个槽，供调试器使用。</summary>
@@ -14,10 +14,21 @@ public sealed partial class VirtualMachine
         var offset = _stack[address + 1];
         return _stack[address] switch
         {
+            0 => 0,
             StackLocation => _stack[offset],
             StaticLocation => _statics.Get(offset),
             var owner => _memory.Heap.GetSlot(new ObjectRef(owner), offset),
         };
+    }
+
+    private void ValidateReturnedLocation(Frame frame)
+    {
+        var owner = _stack[_sp - 2];
+        var offset = _stack[_sp - 1];
+        if (owner == 0 || owner == StackLocation && (uint)offset >= (uint)frame.StackBase)
+        {
+            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "不能返回当前帧中的托管位置。");
+        }
     }
 
     private void PushLocation(int owner, int offset)

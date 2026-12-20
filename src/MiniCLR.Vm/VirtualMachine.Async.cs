@@ -39,6 +39,7 @@ public sealed partial class VirtualMachine
         public HashSet<ObjectRef> PendingTasks { get; } = new();
         public Dictionary<ObjectRef, List<AsyncFiber>> Waiters { get; } = new();
         public Queue<(AsyncFiber? Fiber, ObjectRef Yield)> Ready { get; } = new();
+        public HostScheduler? Host { get; set; }
     }
 
     private bool TryContinueExecution()
@@ -71,8 +72,11 @@ public sealed partial class VirtualMachine
                 }
                 return true;
             }
+
+            scheduler.Current = null;
         }
 
+        DrainHostCompletions(scheduler);
         while (scheduler.Ready.TryDequeue(out var work))
         {
             if (work.Fiber is { } fiber)
@@ -84,11 +88,14 @@ public sealed partial class VirtualMachine
             CompleteTask(scheduler, work.Yield, ObjectRef.Null);
         }
 
+        if (scheduler.Host is { Pending.Count: > 0 }) return false;
+
         if (scheduler.PendingTasks.Count > 0)
         {
             throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "异步任务停止推进，所有剩余任务都在等待未完成的任务。");
         }
 
+        scheduler.Host?.Close();
         _asyncScheduler = null;
         return false;
     }
@@ -146,8 +153,18 @@ public sealed partial class VirtualMachine
     private void AbandonAsyncWork()
     {
         if (_asyncScheduler is not { } scheduler) return;
+        if (scheduler.Host is { } host)
+        {
+            host.Close();
+            foreach (var operation in host.Pending.Values)
+            {
+                operation.CancellationNode = null;
+                _ = CancelHostOperationAsync(operation);
+            }
+        }
         foreach (var fiber in scheduler.Fibers)
         {
+            if (ReferenceEquals(fiber.Frames, _callStack)) continue;
             foreach (var frame in fiber.Frames.Frames)
             {
                 frame.PendingDelegateInvocation?.Targets.Dispose();

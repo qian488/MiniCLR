@@ -229,6 +229,7 @@ public sealed record PropertyDeclaration : MemberDeclaration
 public sealed record MethodDeclaration : MemberDeclaration
 {
     public bool IsAsync { get; init; }
+    public bool ReturnsByReference { get; init; }
     /// <summary>方法级类型参数，例如 <c>Map&lt;T&gt;(...)</c>。</summary>
     public IReadOnlyList<string> TypeParameters { get; init; } = Array.Empty<string>();
 
@@ -286,6 +287,8 @@ public sealed record BlockStatement : Statement
 /// <summary>局部变量声明：<c>int x = 1;</c>、<c>const float pi = 3.14;</c>。</summary>
 public sealed record VariableDeclarationStatement : Statement
 {
+    public bool IsReference { get; init; }
+    public bool HasReferenceInitializer { get; init; }
     /// <summary>变量名。</summary>
     public string Name { get; init; } = string.Empty;
 
@@ -387,6 +390,7 @@ public sealed record ForeachStatement : Statement
 /// <summary>return（带或不带返回值）。</summary>
 public sealed record ReturnStatement : Statement
 {
+    public bool IsReferenceReturn { get; init; }
     /// <summary>返回值（void 方法中为 <c>null</c>）。</summary>
     public Expression? Value { get; init; }
 }
@@ -646,6 +650,7 @@ public enum AssignmentOperator
 /// <summary>赋值表达式（右结合）。目标必须是变量、字段或数组元素。</summary>
 public sealed record AssignmentExpression : Expression
 {
+    public bool IsReferenceAssignment { get; init; }
     /// <summary>赋值目标。</summary>
     public Expression Target { get; init; } = new NullLiteralExpression();
 
@@ -781,6 +786,7 @@ public sealed record LambdaParameter : AstNode
 /// <summary>Lambda 表达式。</summary>
 public sealed record LambdaExpression : Expression
 {
+    public bool IsReferenceExpressionBody { get; init; }
     public bool IsAsync { get; init; }
     public IReadOnlyList<LambdaParameter> Parameters { get; init; } = Array.Empty<LambdaParameter>();
     public Expression? ExpressionBody { get; init; }

@@ -47,6 +47,8 @@ internal sealed class CompilationBuilder
         RegisterGenericTemplates(declarations.Concat(QueryLibrary.Types).Append(TaskTemplate).ToArray());
         CreateUserTypeShells(declarations);
         InstantiateGenericReferences(declarations, topLevelStatements);
+        var readTask = EnsureGenericInstance(TaskTemplate.Name, TaskTemplate, [_compilation.StringType.Type], SourceSpan.None)!;
+        BuiltInLibrary.DeclareAsyncMethods(_userTypes[TaskTemplate.Name], readTask, _userTypes["CancellationToken"]);
         if (requestedInstances is not null)
         {
             foreach (var request in requestedInstances)
@@ -257,11 +259,13 @@ internal sealed class CompilationBuilder
         var stringType = NewType("string", ClassKind.String, isBuiltIn: true);
         var exceptionType = NewType("exception", ClassKind.Exception, isBuiltIn: true);
         var taskType = NewType("Task", ClassKind.Task, isBuiltIn: true);
+        var cancellationTokenType = NewType("CancellationToken", ClassKind.CancellationToken, isBuiltIn: true);
 
         objectType.BaseType = null;
         stringType.BaseType = objectType;
         exceptionType.BaseType = objectType;
         taskType.BaseType = objectType;
+        cancellationTokenType.BaseType = objectType;
 
         _compilation.SetBuiltInRoots(objectType, stringType, exceptionType);
         BuiltInLibrary.DeclareMethods(_compilation, stringType, exceptionType);
@@ -523,7 +527,8 @@ internal sealed class CompilationBuilder
 
         void ValidateMethod(MethodDeclaration method)
         {
-            Validate(method.ReturnType, TypeParameterVariance.Covariant, method.TypeParameters);
+            Validate(method.ReturnType, method.ReturnsByReference ? TypeParameterVariance.Invariant : TypeParameterVariance.Covariant,
+                method.TypeParameters);
             foreach (var parameter in method.Parameters)
             {
                 var position = parameter.PassingMode == ParameterPassingMode.Value
@@ -1083,9 +1088,12 @@ internal sealed class CompilationBuilder
                     {
                         info.DelegateSignature = new MethodSymbol(info, "Invoke", returnType, isStatic: false)
                         {
+                            ReturnsByReference = delegateSignature.ReturnsByReference,
                             Parameters = ResolveParameters(delegateSignature, info),
                             Span = delegateSignature.Span,
                         };
+                        if (delegateSignature.ReturnsByReference && returnType.IsVoid)
+                            Error(DiagnosticCodes.InvalidReturn, "ref 委托不能返回 void。", delegateSignature.Span);
                     }
                 }
                 else if (info.IsEnum) DeclareEnumMembers(info, declaration);
@@ -1409,9 +1417,9 @@ internal sealed class CompilationBuilder
         if (!info.IsInterface && (declaration.Name == declaringName ||
             declaringName.EndsWith("." + declaration.Name, StringComparison.Ordinal)))
         {
-            if (declaration.IsAsync)
+            if (declaration.IsAsync || declaration.ReturnsByReference)
             {
-                Error(DiagnosticCodes.InvalidConversion, "构造函数不能使用 async。", declaration.Span);
+                Error(DiagnosticCodes.InvalidConversion, "构造函数不能使用 async 或 ref 返回。", declaration.Span);
                 return;
             }
             var ctorParameters = ResolveParameters(declaration, info);
@@ -1462,6 +1470,12 @@ internal sealed class CompilationBuilder
             return;
         }
 
+        if (declaration.ReturnsByReference && (returnType.IsVoid || declaration.IsAsync))
+        {
+            Error(DiagnosticCodes.InvalidReturn, "ref 返回需要非 void 的同步方法。", declaration.Span);
+            return;
+        }
+
         var parameters = ResolveParameters(declaration, info, genericBindings);
         var isGeneric = declaration.TypeParameters.Count > 0;
         if (declaration.IsAsync)
@@ -1478,7 +1492,14 @@ internal sealed class CompilationBuilder
         }
         var symbol = new MethodSymbol(info, declaration.Name, returnType, declaration.IsStatic)
         {
+            ReturnsByReference = declaration.ReturnsByReference,
             AsyncResultType = declaration.IsAsync ? returnType.ClassInfo?.TaskResultType ?? TypeSymbol.Void : null,
+            Intrinsic = ReferenceEquals(info.Declaration, QueryLibrary.LookupTemplate) ? declaration.Name switch
+            {
+                "KeyHash" => IntrinsicKind.QueryKeyHash,
+                "KeysEqual" => IntrinsicKind.QueryKeysEqual,
+                _ => IntrinsicKind.None,
+            } : IntrinsicKind.None,
             Parameters = parameters,
             Body = declaration.Body,
             IsUserCode = true,
@@ -1524,6 +1545,7 @@ internal sealed class CompilationBuilder
 
             interfaceMethodSink.Add(new InterfaceMethodSymbol(info, declaration.Name, returnType, parameters)
             {
+                ReturnsByReference = declaration.ReturnsByReference,
                 GenericDefinition = isGeneric ? symbol : null,
             });
             return;
@@ -1765,7 +1787,13 @@ internal sealed class CompilationBuilder
                     slot += field.Type.SlotCount;
                 }
 
-                info.InstanceSlotCount = info.IsDelegate ? 3 : info.IsTask ? 2 + info.TaskResultType.SlotCount : slot;
+                info.InstanceSlotCount = info.Kind switch
+                {
+                    ClassKind.Delegate => 3,
+                    ClassKind.Task => 2 + info.TaskResultType.SlotCount,
+                    ClassKind.CancellationToken => 1,
+                    _ => slot,
+                };
                 if (info.InstanceSlotCount > ushort.MaxValue + 1)
                     Error(DiagnosticCodes.InvalidBytecode, "实例字段槽位超过 65536。", info.Span);
             }
@@ -1906,7 +1934,7 @@ internal sealed class CompilationBuilder
                 var sameReturnType = method.IsGenericDefinition
                     ? method.GenericReturnSignature == baseMethod.GenericReturnSignature
                     : ReferenceEquals(method.ReturnType, baseMethod.ReturnType);
-                if (method.IsStatic || !sameReturnType)
+                if (method.IsStatic || !sameReturnType || method.ReturnsByReference != baseMethod.ReturnsByReference)
                 {
                     Error(DiagnosticCodes.TypeMismatch, "重写方法 '" + method.Name + "' 的签名必须与基类方法一致。", method.Span);
                     continue;
@@ -2003,7 +2031,7 @@ internal sealed class CompilationBuilder
                         ? implementation.GenericReturnSignature == genericContract.GenericReturnSignature &&
                           implementation.GenericConstraintSource.GenericConstraintSignatures.SequenceEqual(genericContract.GenericConstraintSignatures)
                         : MatchesSignature(implementation, contract.ReturnType, contract.Parameters);
-                    if (!matches)
+                    if (!matches || implementation.ReturnsByReference != contract.ReturnsByReference)
                     {
                         Error(
                             DiagnosticCodes.MissingInterfaceImplementation,

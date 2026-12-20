@@ -33,6 +33,9 @@ public sealed class LocalVariableSymbol
 
     internal bool IsManagedReference { get; init; }
     internal bool IsOutParameter { get; init; }
+    internal bool IsRefLocal { get; init; }
+    internal int StorageScopeDepth { get; init; } = 1;
+    internal int ReferenceEscapeDepth { get; init; }
 
     internal CapturedVariable? Capture { get; set; }
 
@@ -136,6 +139,7 @@ public sealed class BoundQueryYieldStatement : BoundStatement
 /// <summary>return。</summary>
 public sealed class BoundReturnStatement : BoundStatement
 {
+    public bool IsReferenceReturn { get; init; }
     public BoundExpression? Expression { get; init; }
 }
 
@@ -216,6 +220,10 @@ public abstract class BoundExpression : BoundNode
         BoundStaticFieldReadExpression field => !field.Field.IsConst,
         BoundArrayIndexExpression element => !element.IsStringIndex,
         BoundStructFieldExpression field => field.Receiver.HasWritableStorage,
+        BoundCallExpression call => call.Method.ReturnsByReference &&
+            (call.Receiver is null || !call.Receiver.Type.IsStruct || call.Receiver.HasWritableStorage),
+        BoundDelegateCallExpression call => call.ReturnsByReference,
+        BoundReferenceAssignmentExpression => true,
         _ => false,
     };
 }
@@ -289,6 +297,12 @@ public sealed class BoundAssignmentExpression : BoundExpression
 
     /// <summary>右值（已转换为目标类型）。</summary>
     public required BoundExpression Value { get; init; }
+}
+
+internal sealed class BoundReferenceAssignmentExpression : BoundExpression
+{
+    internal required LocalVariableSymbol Variable { get; init; }
+    internal required BoundExpression Target { get; init; }
 }
 
 /// <summary>复合赋值（<c>+=</c> 等）：先读目标，按二元运算计算新值，再写回，表达式的值为新值。</summary>
@@ -570,6 +584,9 @@ public enum BinaryKind
 
     DelegateCombine,
     DelegateRemove,
+
+    /// <summary>拼接已转换为字符串的两个操作数。</summary>
+    ConcatString,
 }
 
 /// <summary>方法调用（含属性访问器调用与运行时内置方法调用）。</summary>
@@ -608,6 +625,7 @@ public sealed class BoundNewDelegateExpression : BoundExpression
 
 public sealed class BoundDelegateCallExpression : BoundExpression
 {
+    public bool ReturnsByReference { get; init; }
     public required BoundExpression Delegate { get; init; }
     public required IReadOnlyList<BoundExpression> Arguments { get; init; }
 }

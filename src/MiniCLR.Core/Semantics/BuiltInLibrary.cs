@@ -26,6 +26,35 @@ public static class BuiltInLibrary
         return null;
     }
 
+    internal static void DeclareAsyncMethods(ClassInfo task, ClassInfo readTask, ClassInfo token)
+    {
+        var taskMethods = new Dictionary<string, MethodSymbol>(StringComparer.Ordinal);
+        var tokenMethods = new Dictionary<string, MethodSymbol>(StringComparer.Ordinal);
+
+        void Declare(ClassInfo owner, string name, TypeSymbol returnType, IntrinsicKind kind, bool isStatic,
+            params (string Name, TypeSymbol Type)[] parameters)
+        {
+            var method = new MethodSymbol(owner, name, returnType, isStatic)
+            {
+                Parameters = parameters.Select(p => new ParameterSymbol(p.Name, p.Type, SourceSpan.None)).ToArray(),
+                Intrinsic = kind,
+            };
+            var methods = ReferenceEquals(owner, task) ? taskMethods : tokenMethods;
+            methods.Add(method.SignatureKey, method);
+        }
+
+        Declare(task, "Delay", task.Type, IntrinsicKind.TaskDelay, true, ("milliseconds", TypeSymbol.Int));
+        Declare(task, "Delay", task.Type, IntrinsicKind.TaskDelay, true, ("milliseconds", TypeSymbol.Int), ("token", token.Type));
+        Declare(task, "ReadLine", readTask.Type, IntrinsicKind.TaskReadLine, true);
+        Declare(task, "ReadLine", readTask.Type, IntrinsicKind.TaskReadLine, true, ("token", token.Type));
+        Declare(token, "Create", token.Type, IntrinsicKind.CancellationTokenCreate, true);
+        Declare(token, "Cancel", TypeSymbol.Void, IntrinsicKind.CancellationTokenCancel, false);
+        Declare(token, "IsCancellationRequested", TypeSymbol.Bool, IntrinsicKind.CancellationTokenCheck, false);
+        Declare(token, "ThrowIfCancellationRequested", TypeSymbol.Void, IntrinsicKind.CancellationTokenThrow, false);
+        task.Methods = taskMethods;
+        token.Methods = tokenMethods;
+    }
+
     /// <summary>声明内建类型的方法（在创建 object / string / exception 之后调用）。</summary>
     internal static void DeclareMethods(Compilation compilation, ClassInfo stringType, ClassInfo exceptionType)
     {
@@ -237,4 +266,14 @@ public enum IntrinsicKind
 
     /// <summary>$index_range。</summary>
     IndexOutOfRange,
+
+    QueryKeyHash,
+    QueryKeysEqual,
+
+    TaskDelay,
+    TaskReadLine,
+    CancellationTokenCreate,
+    CancellationTokenCancel,
+    CancellationTokenCheck,
+    CancellationTokenThrow,
 }

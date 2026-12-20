@@ -146,19 +146,19 @@ internal sealed partial class SemanticAnalyzer
                     return (statements, next.ElementType);
                 }
 
-                var output = BindQueryGrouping(body.GroupKey!, selected, statements, wrap);
+                var (group, iterate) = BindQueryGrouping(body.GroupKey!, selected, statements, wrap);
+                if (group.Type.IsErrorType()) return (statements, TypeSymbol.Error);
                 if (body.Continuation is { } continuation)
                 {
                     var nextFrom = new QueryFrom(body.ContinuationName!, null, from.Source) { Span = continuation.Span };
                     // 继续子句只暴露新范围变量。
                     _scopes[^1] = new Scope();
-                    var next = BindQueryBody(nextFrom, output, continuation);
+                    var next = BindQueryBody(nextFrom, group, continuation, iterate);
                     statements.AddRange(next.Statements);
                     return (statements, next.ElementType);
                 }
-                if (output.Type.IsErrorType()) return (statements, TypeSymbol.Error);
-                statements.Add(QueryForEach(output, output.Type.ElementType!, QueryYield));
-                return (statements, output.Type.ElementType!);
+                statements.Add(iterate(QueryYield(group)));
+                return (statements, group.Type);
             }
             finally
             {
@@ -167,27 +167,28 @@ internal sealed partial class SemanticAnalyzer
 
             void AddFrom(QueryFrom clause, BoundExpression iterable)
             {
-                var (sequence, elementType) = BindQuerySource(iterable);
+                var (sequence, elementType, pattern) = BindQuerySource(iterable);
                 var type = clause.Type is { } reference ? ResolveType(reference) ?? TypeSymbol.Error : elementType;
                 var range = DeclareRangeVariable(clause.Name, type, clause.Span);
                 rangeVariables.Add(range);
                 AddWrapper(next => QueryForEach(sequence, elementType, item => QueryBlock(clause.Span,
-                    QueryDeclare(range, BindExplicitConversion(item, type, clause.Span)), next)));
+                    QueryDeclare(range, BindExplicitConversion(item, type, clause.Span)), next), pattern));
             }
         }
 
-        private (BoundExpression Sequence, TypeSymbol ElementType) BindQuerySource(BoundExpression source)
+        private (BoundExpression Sequence, TypeSymbol ElementType, EnumeratorPattern? Pattern) BindQuerySource(BoundExpression source)
         {
             source = UnwrapQueryGroup(source);
-            if (source.Type.ElementType is { } elementType) return (source, elementType);
-            if (QueryElementType(source) is { } queryElement) return (source, queryElement);
-            if (source.Type.IsString) return (source, TypeSymbol.Char);
+            if (source.Type.ElementType is { } elementType) return (source, elementType, null);
+            if (QueryElementType(source) is { } queryElement) return (source, queryElement, null);
+            if (source.Type.IsString) return (source, TypeSymbol.Char, null);
+            if (FindEnumeratorPattern(source.Type) is { } pattern) return (source, pattern.Current.ReturnType, pattern);
             if (!source.Type.IsErrorType())
-                Error(DiagnosticCodes.TypeMismatch, "查询源必须是数组、字符串或查询序列。", source.Span);
-            return (QueryArray(TypeSymbol.Error, QueryInt(0, source.Span)), TypeSymbol.Error);
+                Error(DiagnosticCodes.TypeMismatch, "查询源必须是数组、字符串、查询序列或提供 GetEnumerator、MoveNext 和 Current。", source.Span);
+            return (QueryArray(TypeSymbol.Error, QueryInt(0, source.Span)), TypeSymbol.Error, null);
         }
 
-        private BoundExpression BindQueryValue(Expression expression)
+        private BoundExpression BindQueryValue(Expression expression, bool preserveNull = false)
         {
             var value = BindExpression(expression) ?? ErrorExpression(TypeSymbol.Error, expression.Span);
             if (value.Type.IsVoid)
@@ -196,7 +197,8 @@ internal sealed partial class SemanticAnalyzer
                 return ErrorExpression(TypeSymbol.Error, expression.Span);
             }
 
-            return value.Type.IsNullType() ? BindImplicitConversion(value, _compilation.ObjectType.Type, expression.Span, "查询表达式") : value;
+            return !preserveNull && value.Type.IsNullType()
+                ? BindImplicitConversion(value, _compilation.ObjectType.Type, expression.Span, "查询表达式") : value;
         }
 
         private LocalVariableSymbol DeclareRangeVariable(string name, TypeSymbol type, SourceSpan span)
@@ -217,9 +219,14 @@ internal sealed partial class SemanticAnalyzer
             return buffer.ToArray(statements);
         }
 
-        private BoundStatement QueryForEach(BoundExpression sequence, TypeSymbol elementType, Func<BoundExpression, BoundStatement> body)
+        private BoundStatement QueryForEach(BoundExpression sequence, TypeSymbol elementType, Func<BoundExpression, BoundStatement> body,
+            EnumeratorPattern? pattern = null)
         {
             var element = QueryTemp(elementType, sequence.Span);
+            if (pattern is not null)
+                return BindEnumeratorLoop(pattern, sequence,
+                    current => QueryBlock(sequence.Span, QueryDeclare(element, current), body(QueryRead(element))));
+
             return new BoundForeachStatement
             {
                 Variable = element, IndexVariable = QueryTemp(TypeSymbol.Int, sequence.Span), Iterable = sequence,
@@ -271,7 +278,7 @@ internal sealed partial class SemanticAnalyzer
             Make(kind, left, right, result, left.Span);
 
         private static BoundCallExpression QueryCall(MethodSymbol method, BoundExpression? receiver, SourceSpan span, params BoundExpression[] arguments) =>
-            new() { Method = method, Receiver = receiver, Arguments = arguments, Type = method.ReturnType, Span = span };
+            new() { Method = method, Receiver = receiver, Arguments = arguments, IsVirtualCall = method.IsVirtual, Type = method.ReturnType, Span = span };
 
         private static BoundExpression QueryNew(ClassInfo type, SourceSpan span, params BoundExpression[] arguments) => new BoundNewObjectExpression
         {

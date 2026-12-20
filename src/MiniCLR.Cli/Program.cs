@@ -84,8 +84,9 @@ public static class Program
         Console.WriteLine();
         Console.WriteLine("选项：");
         Console.WriteLine("  --gc <槽数>   堆自动回收阈值（默认 65536）");
+        Console.WriteLine("  --concurrent-gc <槽数>  后台标记阈值（默认 262144，0 禁用）");
         Console.WriteLine("  --max <指令>  指令数上限（防止死循环）");
-        Console.WriteLine("  --no-jit     禁用标量方法 CLR JIT 后端");
+        Console.WriteLine("  --no-jit     禁用 CLR JIT 后端");
     }
 
     // ================================================================== run ==================================================================
@@ -124,9 +125,10 @@ public static class Program
                 "[stat] 指令 " + execution.InstructionsExecuted +
                 "，耗时 " + execution.ElapsedMilliseconds + "ms" +
                 "，GC " + execution.CollectionCount + " 次" +
+                "，后台标记回收 " + execution.ConcurrentCollections + " 次" +
                 "，存活对象 " + execution.LiveObjects +
                 "，峰值栈 " + execution.PeakStackSlots + " 槽" +
-                "，JIT 调用 " + execution.JitCalls);
+                "，JIT 方法 " + execution.JitCalls + "，JIT 基本块 " + execution.JitBlocks);
         }
 
         return 0;
@@ -137,6 +139,7 @@ public static class Program
         var options = new VirtualMachineOptions
         {
             Output = Console.Out,
+            AsyncReadLine = new ConsoleInput(Console.In).ReadLineAsync,
             Trace = trace,
             EnableJit = !HasFlag(args, "--no-jit"),
         };
@@ -144,6 +147,12 @@ public static class Program
         if (GetOptionValue(args, "--gc") is { } gcText && int.TryParse(gcText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var gc) && gc > 0)
         {
             options = options with { GcThresholdSlots = gc };
+        }
+
+        if (GetOptionValue(args, "--concurrent-gc") is { } concurrentGcText &&
+            int.TryParse(concurrentGcText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var concurrentGc) && concurrentGc >= 0)
+        {
+            options = options with { ConcurrentGcMinSlots = concurrentGc };
         }
 
         if (GetOptionValue(args, "--max") is { } maxText && long.TryParse(maxText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var max) && max > 0)

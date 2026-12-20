@@ -209,7 +209,8 @@ public sealed class DebugSession
                 continue;
             }
 
-            result.Add(Make(pair.Value, "local", pair.Key));
+            var byReference = method.RefLocalSlots.Contains(pair.Key);
+            result.Add(Make(pair.Value, byReference ? "ref local" : "local", pair.Key, byReference));
         }
 
         return result;

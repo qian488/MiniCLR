@@ -26,11 +26,16 @@ public static class ImageBuilder
             methods.Add(new ExecutableMethod
             {
                 Name = symbol.QualifiedName,
+                QueryKeySlots = symbol.Intrinsic is IntrinsicKind.QueryKeyHash or IntrinsicKind.QueryKeysEqual
+                    ? BuildQueryKeySlots(symbol.Parameters[0].Type) : null,
                 Instructions = body is not null ? body.Instructions.ToArray() : new[] { new Instruction(OpCode.Ret, 0, 0) },
-                ReturnSlotCount = symbol.ReturnType.IsVoid ? 0 : symbol.ReturnType.SlotCount,
+                ReturnSlotCount = symbol.ReturnSlotCount,
                 AsyncTaskTypeIndex = symbol.IsAsync ? program.Image.GetTypeInfoIndex(symbol.ReturnType) : -1,
+                HostTaskTypeIndex = symbol.Intrinsic is IntrinsicKind.TaskDelay or IntrinsicKind.TaskReadLine
+                    ? program.Image.GetTypeInfoIndex(symbol.ReturnType) : -1,
                 AsyncResultSlotCount = symbol.AsyncResultSlotCount,
-                ReturnTypeName = symbol.ReturnType.Name,
+                ReturnsByReference = symbol.ReturnsByReference,
+                ReturnTypeName = symbol.ReturnsByReference ? "ref " + symbol.ReturnType.Name : symbol.ReturnType.Name,
                 QueryElementSlotCount = symbol.QueryElementType?.SlotCount ?? 0,
                 QueryElementReferences = symbol.QueryElementType?.ReferenceSlotOffsets ?? Array.Empty<int>(),
                 IsStatic = symbol.IsStatic,
@@ -44,6 +49,7 @@ public static class ImageBuilder
                 OwnerTypeName = symbol.DeclaringType.Name,
                 SlotNames = body?.SlotNames ?? new Dictionary<int, string>(),
                 ReferenceSlots = BuildReferenceSlots(symbol, body),
+                RefLocalSlots = body?.RefLocalSlots ?? Array.Empty<int>(),
                 LocalSlotCount = body?.LocalSlotCount ?? 0,
                 ExceptionClauses = body?.ExceptionClauses.ToArray() ?? Array.Empty<ExceptionClause>(),
                 OwnerTypeIndex = program.Image.GetTypeInfoIndex(symbol.DeclaringType.Type),
@@ -214,6 +220,26 @@ public static class ImageBuilder
                 .GroupBy(pair => pair.Name, StringComparer.Ordinal)
                 .ToDictionary(group => group.Key, group => group.First().i, StringComparer.Ordinal),
         };
+    }
+
+    private static QueryKeySlot[] BuildQueryKeySlots(TypeSymbol keyType)
+    {
+        var slots = new List<QueryKeySlot>();
+        AddSlots(keyType, 0);
+        return slots.ToArray();
+
+        void AddSlots(TypeSymbol type, int offset)
+        {
+            if (type.IsStruct)
+            {
+                foreach (var field in type.ClassInfo!.InstanceFields)
+                    AddSlots(field.Type, offset + field.Slot);
+                return;
+            }
+
+            var kind = type.IsFloat ? QueryKeyKind.Float : type.IsReferenceLike ? QueryKeyKind.Reference : QueryKeyKind.Int;
+            slots.Add(new QueryKeySlot(offset, kind));
+        }
     }
 
     private static void BindVariantInterfaceSlots(RuntimeType owner, int[] table,

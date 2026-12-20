@@ -12,8 +12,7 @@ internal sealed class PrimitiveMethodJit
 {
     private delegate long Entry(int[] stack, int start, double[] constants, out long instructions, out int peak);
     private enum ValueKind : byte { Int, Double }
-    private sealed record CacheEntry(PrimitiveMethodJit? Method);
-    private static readonly ConditionalWeakTable<ExecutableMethod, CacheEntry> Cache = new();
+    internal sealed record CacheEntry(PrimitiveMethodJit? Method);
     private static readonly MethodInfo DecodeBits = typeof(PrimitiveMethodJit).GetMethod(nameof(Decode), BindingFlags.Static | BindingFlags.NonPublic)!;
     private static readonly MethodInfo ConvertToInt = typeof(PrimitiveMethodJit).GetMethod(nameof(ToInt), BindingFlags.Static | BindingFlags.NonPublic)!;
     private static readonly MethodInfo Power = typeof(Math).GetMethod(nameof(Math.Pow), [typeof(double), typeof(double)])!;
@@ -33,8 +32,12 @@ internal sealed class PrimitiveMethodJit
     internal long Execute(int[] stack, int start, double[] constants, out long instructions, out int peak) =>
         _execute(stack, start, constants, out instructions, out peak);
 
-    internal static PrimitiveMethodJit? Get(ExecutableMethod method) =>
-        Cache.GetValue(method, static target => new CacheEntry(Compile(target))).Method;
+    internal static PrimitiveMethodJit? Get(ExecutableMethod method)
+    {
+        if (Volatile.Read(ref method.ScalarCode) is { } cached) return cached.Method;
+        var generated = new CacheEntry(Compile(method));
+        return (Interlocked.CompareExchange(ref method.ScalarCode, generated, null) ?? generated).Method;
+    }
 
     private static ValueKind? Scalar(string name) => name switch
     {
@@ -316,11 +319,15 @@ internal sealed class PrimitiveMethodJit
         il.Emit(Cil.Ldc_I4, depth);
         il.Emit(Cil.Bge, done);
         il.Emit(Cil.Ldc_I4, depth);
-        il.Emit(Cil.Stloc, peak); il.MarkLabel(done);
+        il.Emit(Cil.Stloc, peak);
+        il.MarkLabel(done);
     }
 
-    private static void EmitNot(ILGenerator il) { il.Emit(Cil.Ldc_I4_0);
-    il.Emit(Cil.Ceq); }
+    private static void EmitNot(ILGenerator il)
+    {
+        il.Emit(Cil.Ldc_I4_0);
+        il.Emit(Cil.Ceq);
+    }
 
     private static double Decode(int low, int high) => BitConverter.Int64BitsToDouble((long)high << 32 | (uint)low);
 

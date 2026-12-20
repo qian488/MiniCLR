@@ -3,7 +3,7 @@
 `tools/MiniCLR.Benchmarks` 是 MiniCLR 的性能基准工具：把内置的 MiniCLR 源码场景
 交给 `MiniCLR.Core.Compiler` 编译，经 `MiniCLR.Vm.ImageBuilder` 构建可执行映像后，
 在 `MiniCLR.Vm.VirtualMachine` 中重复执行，统计**执行指令数**、**耗时**、
-**ns/指令**、**M 指令/秒**与 **JIT 调用次数**，用于观察优化前后的变化。
+**ns/指令**、**M 指令/秒**、JIT 方法与基本块次数，以及总回收和后台标记回收次数。
 
 工具不依赖外部 NuGet 包，使用独立的 `net8.0` 控制台工程，并已加入
 `run-tests.ps1` 的构建列表与 `MiniCLR.sln`。
@@ -41,7 +41,8 @@ dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --help
 | `--runs N` | 每个场景正式计时 N 次（默认 `3`） |
 | `--warmup N` | 每个场景预热 N 次，不计入结果（默认 `1`） |
 | `--quick` | 快速模式，等价于 `--warmup 0 --runs 1` |
-| `--no-jit` | 禁用 MiniCLR 标量方法 JIT |
+| `--no-jit` | 禁用 MiniCLR JIT |
+| `--no-concurrent-gc` | 使用同步标记和压缩 |
 | `--help` / `-h` | 输出帮助与全部场景说明 |
 
 ---
@@ -63,7 +64,7 @@ dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --help
   - `M 指令/秒 = 指令数 / 中位耗时(ms) / 1,000`
 - **GC 次数**：取各次运行的中位数，来自 `ExecutionResult.CollectionCount`。
 - **执行上限**：`MaxCallDepth = 512`。开启 JIT 时运行内置的有限循环，`--no-jit` 额外启用 10 亿条指令的执行预算。
-- **默认 GC 阈值**：`GcThresholdSlots = 65536` 槽；仅 `gc-stress` 显式设为 `256`。
+- **默认 GC 阈值**：`GcThresholdSlots = 65536` 槽，后台标记在 262144 槽起启用。压力场景单独设置阈值。
 
 ---
 
@@ -78,6 +79,7 @@ dotnet tools/MiniCLR.Benchmarks/bin/Release/net8.0/MiniCLR.Benchmarks.dll --help
 | `array-walk` | 数组分配、下标读写、`foreach` | 分配 `int[50000]` 写入后遍历求和 | `2398830` |
 | `object-alloc` | 类实例分配、构造函数、实例方法 | 分配 5000 个含 2 字段的对象并调用 `Sum()` | `370000` |
 | `gc-stress` | 低阈值 GC、自动回收、存活对象保持 | `GcThresholdSlots=256`，循环分配 5000 个 `int[16]`，同时保留长期存活的 `keep` 数组并验证其内容 | `77247500` |
+| `gc-concurrent` | 后台标记、写屏障、引用保活 | 从 8192 槽触发，持续替换引用数组中的元素并分配临时数组 | `36000,39999` |
 
 场景源码与期望输出定义在 `tools/MiniCLR.Benchmarks/ScenarioCatalog.cs`；
 新增场景时在该文件中追加一个 `Scenario` 即可，注意同时给出 `ExpectedOutput`。

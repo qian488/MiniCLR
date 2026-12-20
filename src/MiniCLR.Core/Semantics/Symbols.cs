@@ -39,6 +39,10 @@ public sealed class MethodSymbol
     /// <summary>返回类型。</summary>
     public TypeSymbol ReturnType { get; }
 
+    public bool ReturnsByReference { get; init; }
+
+    public int ReturnSlotCount => ReturnsByReference ? 2 : ReturnType.SlotCount;
+
     public TypeSymbol? QueryElementType { get; internal set; }
 
     internal TypeSymbol? AsyncResultType { get; init; }
@@ -321,6 +325,8 @@ public sealed class InterfaceMethodSymbol
     /// <summary>返回类型。</summary>
     public TypeSymbol ReturnType { get; }
 
+    public bool ReturnsByReference { get; init; }
+
     /// <summary>参数列表。</summary>
     public IReadOnlyList<ParameterSymbol> Parameters { get; }
 
@@ -355,6 +361,9 @@ public enum ClassKind
 
     /// <summary>内建异步任务。</summary>
     Task,
+
+    /// <summary>异步操作的取消令牌。</summary>
+    CancellationToken,
 }
 
 /// <summary>类型元数据（类与接口共用）。</summary>
@@ -459,8 +468,8 @@ public sealed class ClassInfo
     /// <summary>该类型（含继承）可达的所有接口。</summary>
     public IReadOnlyList<ClassInfo> AllInterfaces { get; internal set; } = Array.Empty<ClassInfo>();
 
-    /// <summary>是否为内建类型（string / exception）。</summary>
-    public bool IsBuiltIn => Kind is ClassKind.String or ClassKind.Exception or ClassKind.Task;
+    /// <summary>是否由运行时提供专用实现。</summary>
+    public bool IsBuiltIn => Kind is ClassKind.String or ClassKind.Exception or ClassKind.Task or ClassKind.CancellationToken;
 
     /// <summary>源码位置。</summary>
     public SourceSpan Span { get; internal set; }

@@ -1,7 +1,12 @@
 using MiniCLR.Core.Bytecode;
+using MiniCLR.Core.Semantics;
 using MiniCLR.Runtime;
 
 namespace MiniCLR.Vm;
+
+internal enum QueryKeyKind { Int, Float, Reference }
+
+internal readonly record struct QueryKeySlot(int Offset, QueryKeyKind Kind);
 
 public sealed partial class VirtualMachine
 {
@@ -10,6 +15,67 @@ public sealed partial class VirtualMachine
     private const int CursorCurrentStart = HeapLayout.HeaderSlots + ImageBuilder.QueryCursorHeaderSlots;
     private const int CursorRunning = -2;
     private const int CursorComplete = -1;
+
+    private void ExecuteQueryKeyIntrinsic(ExecutableMethod method, QueryKeySlot[] slots)
+    {
+        var start = _sp - method.TotalArgumentSlots;
+        if (method.Intrinsic == IntrinsicKind.QueryKeyHash)
+        {
+            var hash = new HashCode();
+            foreach (var slot in slots)
+            {
+                var index = start + slot.Offset;
+                var part = slot.Kind switch
+                {
+                    QueryKeyKind.Float => ReadQueryKeyDouble(index).GetHashCode(),
+                    QueryKeyKind.Reference => HashQueryReference(new ObjectRef(_stack[index])),
+                    _ => _stack[index],
+                };
+                hash.Add(part);
+            }
+            _sp = start;
+            PushSlot(hash.ToHashCode());
+            return;
+        }
+
+        var right = start + method.ParameterSlotCounts[0];
+        var equal = true;
+        foreach (var slot in slots)
+        {
+            var a = start + slot.Offset;
+            var b = right + slot.Offset;
+            equal = slot.Kind switch
+            {
+                QueryKeyKind.Float => ReadQueryKeyDouble(a).Equals(ReadQueryKeyDouble(b)),
+                QueryKeyKind.Reference => ReferencesEqual(new ObjectRef(_stack[a]), new ObjectRef(_stack[b])),
+                _ => _stack[a] == _stack[b],
+            };
+            if (!equal) break;
+        }
+        _sp = start;
+        PushBool(equal);
+    }
+
+    private double ReadQueryKeyDouble(int index) =>
+        BitConverter.Int64BitsToDouble((uint)_stack[index] | ((long)_stack[index + 1] << 32));
+
+    private int HashQueryReference(ObjectRef reference)
+    {
+        if (reference.IsNull) return 0;
+        var heap = _memory.Heap;
+        if (heap.HasFlag(reference, HeapLayout.FlagString))
+            return _memory.GetString(reference).GetHashCode(StringComparison.Ordinal);
+        if (!heap.HasFlag(reference, HeapLayout.FlagDelegate)) return reference.Index;
+
+        var hash = new HashCode();
+        hash.Add(heap.GetTypeIndex(reference));
+        foreach (var target in EnumerateDelegateTargets(reference))
+        {
+            hash.Add(heap.GetSlot(target, HeapLayout.HeaderSlots));
+            hash.Add(heap.GetSlot(target, HeapLayout.HeaderSlots + 1));
+        }
+        return hash.ToHashCode();
+    }
 
     private void CreateQueryCursor()
     {
@@ -42,6 +108,36 @@ public sealed partial class VirtualMachine
         if (pc == CursorRunning)
             throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "查询游标已在执行。");
 
+        ResumeQueryCursor(caller, cursor, method, pc);
+    }
+
+    private void DisposeQueryCursor(Frame caller, int slot)
+    {
+        var cursor = new ObjectRef(_stack[caller.SlotBase + slot]);
+        if (cursor.IsNull) return;
+        var heap = _memory.Heap;
+        var pc = heap.GetSlot(cursor, CursorPcSlot);
+        if (pc == CursorComplete) return;
+        if (pc == CursorRunning)
+            throw new VmRuntimeException(RuntimeExceptionKind.InvalidCast, "查询游标已在执行。");
+
+        var method = _image.Methods[heap.GetSlot(cursor, CursorMethodSlot)];
+        // A cursor may only suspend at a yield. Its saved PC points just past that instruction.
+        if (pc == 0 || !method.ExceptionClauses.Any(clause => clause.Kind == ExceptionClauseKind.Finally &&
+            pc - 1 >= clause.Start && pc - 1 < clause.End))
+        {
+            CompleteQueryCursor(cursor);
+            return;
+        }
+
+        var frame = ResumeQueryCursor(caller, cursor, method, pc);
+        frame.IsDisposingQuery = true;
+        LeaveProtectedRegion(frame, method.Instructions.Length);
+    }
+
+    private Frame ResumeQueryCursor(Frame caller, ObjectRef cursor, ExecutableMethod method, int pc)
+    {
+        var heap = _memory.Heap;
         var start = _sp;
         var savedFrameStart = CursorCurrentStart + method.QueryElementSlotCount;
         PushRef(new ObjectRef(heap.GetSlot(cursor, savedFrameStart)));
@@ -54,6 +150,7 @@ public sealed partial class VirtualMachine
         foreach (var reference in method.ReferenceSlots)
             _stackReferences[start + reference] = true;
         heap.SetSlot(cursor, CursorPcSlot, CursorRunning);
+        return frame;
     }
 
     private void ReadQueryCursor(Frame frame, int slot)

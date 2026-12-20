@@ -49,6 +49,7 @@ public sealed class JitTests
         Assert.That(result.Success, Is.True, result.ErrorMessage);
         Assert.That(observed, Is.EqualTo(result.InstructionsExecuted));
         Assert.That(result.JitCalls, Is.Zero);
+        Assert.That(result.JitBlocks, Is.Zero);
         Assert.That(output.ToString(), Is.EqualTo("8"));
     }
 
@@ -123,5 +124,66 @@ public sealed class JitTests
         Assert.That(compiled.InstructionsExecuted, Is.EqualTo(interpreted.InstructionsExecuted));
         Assert.That(compiled.PeakStackSlots, Is.EqualTo(interpreted.PeakStackSlots));
         Assert.That(compiled.JitCalls, Is.EqualTo(3));
+    }
+
+    [Test]
+    public void BasicBlocksPreserveReferencesCallsAndFinallyUnwinding()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            class Box {
+                int number;
+                Box(int value) { number = value; }
+                virtual int Scale(int input) { return input * number; }
+            }
+            class Ops {
+                static int initial = Init();
+                static int Init() { print("init;"); return 3; }
+                static int Twice(int value) { return initial + value * 2; }
+            }
+            int Read(Box[] data, int divisor) {
+                try {
+                    Box box = data[0];
+                    int value = Ops.Twice(box.Scale(data.Length));
+                    data[0].number += value;
+                    return box.number / divisor;
+                } finally { print("finally;"); }
+            }
+            Box[] boxes = new Box[1];
+            boxes[0] = new Box(7);
+            print(Read(boxes, 2), ";");
+            try { Read(boxes, 0); } catch (exception e) { print(e.Message, ";", boxes[0].number); }
+            """));
+        using var compiledOutput = new StringWriter();
+        using var interpretedOutput = new StringWriter();
+        var compiled = new VirtualMachine(image, new VirtualMachineOptions { Output = compiledOutput }).Run();
+        var interpreted = new VirtualMachine(image, new VirtualMachineOptions { Output = interpretedOutput, EnableJit = false }).Run();
+
+        Assert.That(compiled.Success, Is.True, compiled.ErrorMessage);
+        Assert.That(interpreted.Success, Is.True, interpreted.ErrorMessage);
+        Assert.That(compiledOutput.ToString(), Is.EqualTo(interpretedOutput.ToString()));
+        Assert.That(compiledOutput.ToString(), Does.StartWith("init;finally;12;finally;").And.EndWith(";75"));
+        Assert.That(compiled.PeakStackSlots, Is.EqualTo(interpreted.PeakStackSlots));
+        Assert.That(compiled.InstructionsExecuted, Is.EqualTo(interpreted.InstructionsExecuted));
+        Assert.That(compiled.JitBlocks, Is.GreaterThan(0));
+        Assert.That(interpreted.JitBlocks, Is.Zero);
+    }
+
+    [Test]
+    public void CompiledChecksPreserveTheFaultingInstructionLocation()
+    {
+        var image = ImageBuilder.Build(TestHost.Compile("""
+            int Read(int[] values, int index) {
+                int next = index + 1;
+                return values[next];
+            }
+            print(Read(new int[1], 1));
+            """));
+        var compiled = new VirtualMachine(image).Run();
+        var interpreted = new VirtualMachine(image, new VirtualMachineOptions { EnableJit = false }).Run();
+
+        Assert.That(compiled.Success, Is.False);
+        Assert.That(compiled.Diagnostics.Select(item => (item.Code, item.Span, item.Message)),
+            Is.EqualTo(interpreted.Diagnostics.Select(item => (item.Code, item.Span, item.Message))));
+        Assert.That(compiled.InstructionsExecuted, Is.EqualTo(interpreted.InstructionsExecuted));
     }
 }
